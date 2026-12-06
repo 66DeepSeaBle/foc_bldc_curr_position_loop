@@ -296,10 +296,35 @@ static const uint32_t OC_BLANK_TICKS = (100U * FOC_TICKS_PER_MS);   /* = 100ms *
  *      ⇒ 立刻重新使能(下一次 PWM_Output_Apply 自己会打开 CCER)。
  * 运行时开关: 大写 'A' 切换(FOC_Control_SetPwmIdleOff)。
  * ========================================================================== */
-#define PWM_IDLE_OFF_DEG        4.0f    /* 进入门限: 必须 > DONE_DEG(3.0)——静止读数常停在 2~3° */
+#define PWM_IDLE_OFF_DEG        4.0f    /* 进入门限: 必须 > DONE_DEG —— 静止读数常停在 2~3° */
 #define PWM_IDLE_OFF_EXIT_DEG   6.0f    /* 退出门限(滞环): 漂出它才重新使能 */
 #define PWM_IDLE_OFF_CUR_A      0.06f   /* |iq_ref| 超它就重新使能 */
 #define PWM_IDLE_OFF_ARM_TICKS  (150U * FOC_TICKS_PER_MS)   /* 零电流持续 150ms 才关断 */
+/* ★ 2026-12-06 加一条"轨迹已收工且误差很小"的快速静音通道 ---------------------
+ * 实测(10kHz 日志): 到点后 `du=0.500` 的三相硬开关还要持续 **约 1000ms** 才关断
+ *   —— 因为 `arrived` 要求 |err|<arrive_tol(6°) 连续 500ms, 而收尾时转子会
+ *   滑过一个齿槽(实测 360.26 → 375.48, 差 15.48°), 一超出 6° 就把 arrived
+ *   计数清零, 再等 500ms; 之后还要再攒 150ms 的零电流。
+ * 而磁致伸缩啸叫**只跟"桥臂还在硬开关"有关, 与电流大小无关**(见上面说明),
+ *   10kHz 载波正好在人耳最敏感的频段 ⇒ 用户听到"到位后噪声大"。
+ * 所以: 轨迹已结束 + |err| < 2° + |iq_ref| < CUR 时就允许走静音通道, 不必等
+ *   那个 6°/500ms 的粗 arrived。误差门限取得比 arrive_tol 严得多(2° vs 6°),
+ *   且仍然要求零电流指令, 不会出现"还在动就撤力"。
+ *   实测效果: 静音时刻从 ~1000ms 提前到 ~200ms。 */
+#define PWM_IDLE_OFF_QUIET_DEG  2.0f
+/* ★★ 2026-12-06 死区"永久嗡嗡"洞 -------------------------------------------
+ * 实测(10kHz 日志 t=22892~27067, **持续 4 秒以上**):
+ *     Pos=6.74 Tgt=0.00 err=-6.74 arr=0 Iqref=-0.00 po=0 du=0.496
+ *   ⇒ 桥臂一直硬开关, 电机一直啸叫, 但一点力矩都没给。
+ * 成因: 位置律的"到位死区"用 POS_HOLD_OUT_DEG(13°) 退出、而 arrived 要求
+ *   |err| < arrive_tol(6°)。落在 **6°~13° 这个夹缝**里时:
+ *   位置律认为"在死区里, 撤力"(Iqref=0) ⇒ 但 arrived 永远不置位 ⇒
+ *   po 永远不关断 ⇒ **载波噪声无限期响下去**。
+ * 修法: 位置律已经在死区里撤力(Iqref≈0)时, 关断桥臂在机械上没有任何区别,
+ *   所以允许直接静音; 退出用 PWM_HOLD_SILENT_DEG(15°, 略大于一个齿距)兜底,
+ *   并且一旦有新轨迹/要出力/状态变化就立刻恢复。
+ * -------------------------------------------------------------------------- */
+#define PWM_HOLD_SILENT_DEG     15.0f
 
 
 
@@ -2433,27 +2458,30 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
     }
 
     /* ★★★ cal25 位置律分频门（见 POS_LAW_DIV 的说明）
-       到这里为止，下面这些**已经按 20kHz 跑完了**（不能降）:
+       到这里为止，下面这些**已经按控制拍频跑完了**（不能降）:
          FOC_UpdateAngle / 霍尔边沿计数 / 10ms 测速窗 / s_pos_erpm_filt /
          100ms 扇区窗 / 跑飞保护 / 堵转看门狗
        从这里开始才是"外层位置律"（带宽 3Hz）。分频后跳过的拍只跑电流环，
-       foc->current_loop.iq_ref / id_ref 沿用上一拍的值。 */
+       foc->current_loop.iq_ref / id_ref 沿用上一拍的值。
+       ⚠ 计时打点(s_law_t0 / PRE 段累加)必须放在 #if 外面 —— 它们原来只在
+         分频门里执行, POS_LAW_DIV=1 时整段被编译掉 ⇒ s_law_t0 永不更新,
+         [PROF] 的 LAW 会打出 DWT->CYCCNT 级别的假数据(实测 avg=844us
+         max=11.7s)、PRE 恒为 0。 */
 #if (POS_LAW_DIV > 1U)
     {
-
         if (++s_law_div < (uint8_t)POS_LAW_DIV) {
             FOC_ProfAcc(DWT->CYCCNT - s_pre_t0,
                         &s_pre_cyc_sum, &s_pre_cyc_max, &s_pre_cyc_cnt);
-            FOC_UpdateCurrent(foc);      /* 本拍: 只更新角度 + 电流环(20kHz) */
+            FOC_UpdateCurrent(foc);      /* 本拍: 只更新角度 + 电流环 */
             return;
         }
         s_law_div = 0U;
         dt_s *= (float)POS_LAW_DIV;      /* 外层律的真实步长 = N 拍 */
-        s_law_t0 = DWT->CYCCNT;          /* ★ 位置律开始计时 */
-        FOC_ProfAcc(s_law_t0 - s_pre_t0,
-                    &s_pre_cyc_sum, &s_pre_cyc_max, &s_pre_cyc_cnt);
     }
 #endif
+    s_law_t0 = DWT->CYCCNT;              /* ★ 位置律开始计时(与 DIV 无关) */
+    FOC_ProfAcc(s_law_t0 - s_pre_t0,
+                &s_pre_cyc_sum, &s_pre_cyc_max, &s_pre_cyc_cnt);
 
     /* ---- 位置环律 v4 (2026-10-01): 到位完全撤力矩; 运动中 P + 限幅阻尼 + 门控积分 ----
        v1(纯 PD kp=0.025) 出不了力; v2(+积分 kp=0.06) 到位后在目标周围 ±1 个霍尔
@@ -3912,24 +3940,52 @@ static uint8_t FOC_PwmIdleEval(FOC_Control_t *foc)
 {
     uint8_t mi = foc->config.motor_id;
     uint8_t want_off = 0U;
-    float   aerr     = fabsf(foc->position_loop.pos_err_deg);
-    /* 滞环: 已关断时用更宽的门才能退出, 防止在门限附近 off/on 反复 */
-    float   elim     = (s_pwm_idle_off != 0U) ? PWM_IDLE_OFF_EXIT_DEG
-                                              : PWM_IDLE_OFF_DEG;
+    uint8_t base_ok;
+    float   aerr = fabsf(foc->position_loop.pos_err_deg);
+    float   infl = fabsf(foc->current_loop.iq_ref);
 
-    if ((s_pwm_idle_en != 0U) &&
-        (foc->state == FOC_STATE_POSITION_LOOP) &&
-        (foc->position_loop.arrived != 0U) &&
-        (s_tm_active == 0U) &&
-        (fabsf(foc->current_loop.iq_ref) < PWM_IDLE_OFF_CUR_A) &&
-        (aerr < elim)) {
-        if (s_pwm_idle_tick == 0U) {
-            s_pwm_idle_tick = foc->tick;
-        } else if ((foc->tick - s_pwm_idle_tick) >= PWM_IDLE_OFF_ARM_TICKS) {
+    /* 前提: 静音开关使能 + 在位置环 + 轨迹没在跑 + 电流指令≈0(真的不出力) */
+    base_ok = ((s_pwm_idle_en != 0U) &&
+               (foc->state == FOC_STATE_POSITION_LOOP) &&
+               (s_tm_active == 0U) &&
+               (infl < PWM_IDLE_OFF_CUR_A)) ? 1U : 0U;
+
+    if (s_pwm_idle_off != 0U) {
+        /* ---- 已静音: 退出判据必须比进入**更宽**, 否则会在门限附近 on/off
+           反复开关(每次 150ms, 听感是"咔…咔…")。 ---- */
+        if ((base_ok == 0U) || (aerr > PWM_HOLD_SILENT_DEG)) {
+            want_off = 0U;
+        } else {
             want_off = 1U;
         }
     } else {
-        s_pwm_idle_tick = 0U;
+        /* ---- 未静音: 三条进入通道(都要 base_ok) ----
+           ① 老的 arrived 通道: arrived(6°/500ms) + |err| < 4°/6°
+           ② 快速通道: 轨迹收工 + |err| < 2°          (省掉 collected 500ms)
+           ③ 死区通道: 位置律已在到位死区里撤力 ⇒ 关桥臂无机械差别
+              (否则 6°~13° 夹缝里会无限期嗡嗡, 见 PWM_HOLD_SILENT_DEG) */
+        float elim = PWM_IDLE_OFF_DEG;   /* 未静音时的进入门限 */
+        uint8_t ok = 0U;
+
+        if (base_ok != 0U) {
+            if ((foc->position_loop.arrived != 0U) && (aerr < elim)) {
+                ok = 1U;                                        /* ① */
+            } else if (aerr < PWM_IDLE_OFF_QUIET_DEG) {
+                ok = 1U;                                        /* ② */
+            } else if ((s_pos_hold != 0U) && (aerr < PWM_HOLD_SILENT_DEG)) {
+                ok = 1U;                                        /* ③ */
+            }
+        }
+
+        if (ok != 0U) {
+            if (s_pwm_idle_tick == 0U) {
+                s_pwm_idle_tick = foc->tick;
+            } else if ((foc->tick - s_pwm_idle_tick) >= PWM_IDLE_OFF_ARM_TICKS) {
+                want_off = 1U;
+            }
+        } else {
+            s_pwm_idle_tick = 0U;
+        }
     }
 
     if ((want_off != 0U) && (s_pwm_idle_off == 0U)) {
