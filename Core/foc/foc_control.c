@@ -1736,7 +1736,20 @@ static void FOC_Priv_Reset(uint8_t mi)
  * ⚠ POS_TM_TAIL_BRAKE_A 必须**小于破静摩擦(1.15A)**: 这样它只能"把在动的
  *   转子刹住", 一旦停住就再也推不动 ⇒ 不会反方向又弹回去一个齿槽。
  * -------------------------------------------------------------------------- */
-#define POS_TM_TAIL_BRAKE_A        0.70f
+#define POS_TM_TAIL_BRAKE_A        0.70f  /* 刹车电流的**基数**(A) */
+/* ★ 2026-12-06l: 刹车电流按速度加码 —— 0.70A 对慢行程够用, 对快行程刹不住。
+   实测(fw 2026-12-06k, 0->360, v_cruise=751deg/s):
+     t=39932 Pos=344.94 err=+15.06           ← 还差 15°, 速度 ~149deg/s
+     [TM] brake 700mA x 60ms: err=-10mdeg    ← 在越过目标那一刻准点刹了
+     t=40033 Pos=359.99 err=+0.01  Iqref=-0.70  ← 刹车在轨
+     t=40134 Pos=365.20 err=-5.20  Iqref=-0.70  ← 却还是滑了 5.2°
+   反推有效减速度只有 ~2100deg/s²(≈0.21A), 而 0.70A+滑动摩擦本该给 13000deg/s²。
+   0.70A 抵不过齿槽势能(=滚过齿峰后那一格的下坡)。⇒ 基础 0.70A + 0.004A/(deg/s)。
+   140deg/s ⇒ 1.26A, 375deg/s ⇒ 2.20A(封顶)。
+   ⚠ 封顶 2.20A < band 3.00A, 且刹车只在"已越过目标 + 还在往前冲 + |v|>门限"
+     时才生效 —— 一停住或一反向就立刻退出, 所以不存在"把转子反推回去"的风险。 */
+#define POS_TM_TAIL_BRAKE_K        0.0040f
+#define POS_TM_TAIL_BRAKE_MAX_A     2.20f
 #define POS_TM_TAIL_BRAKE_TICKS    (60U * FOC_TICKS_PER_MS)
 /* ★★★ 2026-12-06k 刹车触发条件: "**越过目标**且仍在往前冲" ----------------------
  * 历史(为什么不是别的东西):
@@ -1942,6 +1955,19 @@ static void FOC_Priv_Reset(uint8_t mi)
        持续振动/嗡嗡); 就让它停在齿槽里, 由齿槽自己保持;
      · 读数超过 10° 才算"真差一个齿槽", 才允许发破黏脉冲。 */
 #define POS_ACCEPT_BAND_DEG      8.0f
+/* ★ 2026-12-06l 普通律/CREEP 的"越过目标即刹车"门限 -------------------------
+ * 三个条件同时成立才刹(与轨迹律 ⑦ 的区别: 这里没有 s_tm_sgn, 判据必须更保守,
+ * 否则会把"卡在齿里往后抖一下"误判成"越过目标"):
+ *   · |err| > 1.5deg   : 1.5° 以内是齿槽平衡点的正常残差, 不该动;
+ *   · |err| < 15deg    : 只刹"刚冲过目标的那一格"; 误差比一个齿距还大说明是
+ *                        别的工况(卡住/换目标), 不该由这条接管;
+ *   · |v|   > 100eRPM  : ≈150deg/s。CREEP 的正常接近速度只有 ~130eRPM,
+ *                        真正滑过齿时的速度是 200~400eRPM ⇒ 门限取在两者之间,
+ *                        正常爬行永不触发, 只有"破黏滑出去"才触发。
+ *                        (门限太低会让 0.70A+ 变成常态摩擦, 最后一格再也爬不动。) */
+#define POS_OVERSHOOT_BRAKE_MIN_DEG    1.5f
+#define POS_OVERSHOOT_BRAKE_MAX_DEG   15.0f
+#define POS_OVERSHOOT_BRAKE_MIN_ERPM 100.0f
 /* 脱困刹车只在该刹的时候给(时长由 POS_ESCAPE_BRAKE_TICKS 定) */
 #define POS_ESC_BRAKE_V_ERPM    60.0f
 #define POS_ESC_BRAKE_MIN_TICKS (25U * FOC_TICKS_PER_MS)
@@ -2296,6 +2322,18 @@ static float s_tail_iq_max    = POS_TM_TAIL_IQ_MAX_DEF_A;    /* 收尾踢驱动�
 #define POS_TM_VMAX_MECH_DEG_S  (s_vmax_deg_s)
 #undef  POS_TM_ACC_MAX_DEG_S2
 #define POS_TM_ACC_MAX_DEG_S2   (s_accmax_deg_s2)
+
+/* 统一的"越过目标刹车"电流(A): 基础 0.70A + 按速度加码, 上限 2.20A / band。
+   轨迹律(定时运动)和普通律(CREEP / 直接换目标)共用同一条曲线 —— 见
+   POS_TM_TAIL_BRAKE_A 上面那段实测记录(0.70A 在快行程上刹不住)。 */
+static float FOC_OvershootBrakeA(float v_deg_s)
+{
+    float br = POS_TM_TAIL_BRAKE_A + POS_TM_TAIL_BRAKE_K * fabsf(v_deg_s);
+
+    if (br > POS_TM_TAIL_BRAKE_MAX_A) { br = POS_TM_TAIL_BRAKE_MAX_A; }
+    if (br > s_iq_cap_a)              { br = s_iq_cap_a; }
+    return br;
+}
 
 static void FOC_App_SetIqCap(float cap)
 {
@@ -3066,8 +3104,7 @@ static void FOC_PosTrajLaw(FOC_Control_t *foc, float err, float pos_now_deg,
                         }
                         if (s_pos_tail_brake_end != 0U) {
                             if (foc->tick < s_pos_tail_brake_end) {
-                                float br = POS_TM_TAIL_BRAKE_A;
-                                if (br > s_iq_cap_a) { br = s_iq_cap_a; }
+                                float br = FOC_OvershootBrakeA(s_tm_vobs);
                                 s_tm_iq = -(float)s_tm_sgn * br;
                                 if ((s_pos_tail_log & 0x02U) == 0U) {
                                     s_pos_tail_log |= 0x02U;
@@ -3672,6 +3709,40 @@ static float FOC_PosForceLaw(FOC_Control_t *foc, float err, float v,
         if (braking) lim = POS_DAMP_MAX_A;
         if (iq_target >  lim) iq_target =  lim;
         if (iq_target < -lim) iq_target = -lim;
+    }
+
+    /* ⑦b 普通律 / CREEP 的"越过目标即刹车" -------------------------------------
+       与轨迹律 ⑦ 是**同一套判据和同一条电流曲线**(FOC_OvershootBrakeA), 只是这里
+       没有 s_tm_sgn, 用 err 与 v 的符号关系判断:
+         · err*v < 0            ⇒ 转子在**背离**目标跑(= 已经越过目标还带着速)
+         · |err| 1.5~15 deg     ⇒ 不是齿槽平衡点残差, 也不接管"卡住/换目标"工况
+         · |v| > 100eRPM        ⇒ 正常 CREEP(~130eRPM)永不触发, 只有破黏滑出去
+                                   (200~400eRPM)才刹
+       为什么普通律也需要: 定时轨迹在 err 还有十几度时 giveup(250ms 无进展)之后
+       就交给 CREEP, 而 CREEP 最大能出 POS_SOFT_IQ_MAX_A(1.60A), 一破黏就滑过
+       1.5 个齿 —— 实测 fw 2026-12-06j 的 135->270: 轨迹结束后一口气滑 40deg,
+       冲过目标 23.63deg。⑦ 只覆盖定时轨迹, 这一段一直在裸奔。
+       ⚠ 只接管 APPROACH 子状态: TRACK 由轨迹律 ⑦ 负责(用 s_tm_sgn 判方向, 更准);
+         ARRIVED / SETTLE 是**故意撤力**(PWM 关断)的状态, 不许在这里重新给力矩
+         —— 它们要求 |v| < POS_ARRIVE_V_ERPM(40eRPM), 与这里的 >100eRPM 本来
+         就互斥, 但显式写出来更不容易被后人改坏。 */
+    if ((s_pos_sub == FOC_POSSUB_APPROACH) && ((err * v) < 0.0f) &&
+        (fabsf(err) > POS_OVERSHOOT_BRAKE_MIN_DEG) &&
+        (fabsf(err) < POS_OVERSHOOT_BRAKE_MAX_DEG) &&
+        (fabsf(v)   > POS_OVERSHOOT_BRAKE_MIN_ERPM)) {
+        if (foc->tick >= s_pos_tail_brake_end) {
+            s_pos_tail_brake_end = foc->tick + POS_TM_TAIL_BRAKE_TICKS;
+        }
+        if (foc->tick < s_pos_tail_brake_end) {
+            float br = FOC_OvershootBrakeA(v * 1.5f);   /* eRPM → 机械 deg/s */
+
+            iq_target = (err > 0.0f) ? br : -br;
+            if ((s_pos_tail_log & 0x04U) == 0U) {
+                s_pos_tail_log |= 0x04U;
+                LOGD("[POS] overshoot brake %dmA: err=%dmdeg v=%derpm\r\n",
+                     (int)(br * 1000.0f), (int)(err * 1000.0f), (int)v);
+            }
+        }
     }
 
     return iq_target;
