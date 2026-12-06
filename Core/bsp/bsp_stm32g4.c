@@ -14,6 +14,7 @@
   ******************************************************************************
   */
 #include "bsp.h"
+#include "board_config.h"  /* 引脚 / 外设句柄 / DMA / 定时器 —— 只有本文件需要 */
 #include "main.h"
 #include "adc.h"
 #include "opamp.h"

@@ -16,7 +16,11 @@
 #ifndef __BSP_H__
 #define __BSP_H__
 
-#include "board_config.h"
+/* ★ 2026-12-06 (P0): 只 include motor_config.h(纯参数, 无 HAL)。
+   本头文件以前 include board_config.h, 于是"只想要 BSP 接口"的文件也会被拖进
+   stm32g4xx_hal.h。board_config.h(引脚/外设句柄)现在只由 bsp_stm32g4.c 自己用。 */
+#include "motor_config.h"
+#include <stdint.h>
 
 #define BSP_MOTOR_A   0U
 #define BSP_MOTOR_B   1U
