@@ -33,7 +33,7 @@
 
 /* 固件版本标签: 开机打一次, 并跟着 [ADCR] 每秒打一次 —— 只截日志中段也能确认
    跑的是哪一版(反复吃过"烧的不是当前源码"的亏)。 */
-#define FW_BUILD_TAG  "2026-12-06h G474 dual 10k tailcap"
+#define FW_BUILD_TAG  "2026-12-06i G474 dual 10k apprcap"
 
 /* 零电流标定采样点数 */
 #define APP_CAL_SAMPLES   128U
@@ -607,6 +607,24 @@ static void App_HandleKey(int ch)
            不能假设它等于目标。要做 ±1° 只能换编码器。 */
         FOC_App_SetSpeed(FOC_App_GetSpeed() - 20.0f);
         LOGD("[CMD] speed band -> %.0f deg/s\r\n", FOC_App_GetSpeed());
+    } else if (ch == '>' || ch == '<') {
+        /* ★ 2026-12-06i 运行时调参(免烧录): 逼近段阻尼倍率 */
+        FOC_App_SetApproachDampMult(FOC_App_GetApproachDampMult()
+                                    + ((ch == '>') ? 0.25f : -0.25f));
+        LOGD("[CMD] M%u appr damp -> %.2fx\r\n", (unsigned)(s_sel + 1U),
+             (double)FOC_App_GetApproachDampMult());
+    } else if (ch == '.' || ch == ',') {
+        /* 逼近段"只破一格"驱动侧上限 */
+        FOC_App_SetApproachIqMax(FOC_App_GetApproachIqMax()
+                                 + ((ch == '.') ? 0.05f : -0.05f));
+        LOGD("[CMD] M%u appr iq cap -> %.2fA\r\n", (unsigned)(s_sel + 1U),
+             (double)FOC_App_GetApproachIqMax());
+    } else if (ch == ':' || ch == ';') {
+        /* 收尾踢驱动侧上限 */
+        FOC_App_SetTailIqMax(FOC_App_GetTailIqMax()
+                             + ((ch == ':') ? 0.05f : -0.05f));
+        LOGD("[CMD] M%u tail kick cap -> %.2fA\r\n", (unsigned)(s_sel + 1U),
+             (double)FOC_App_GetTailIqMax());
     } else if (ch >= '0' && ch <= '9') {
         /* 数字键 = 45°×n。
            ★★★ cal20 (2026-10-18) —— **一律走定时轨迹**。
@@ -1024,6 +1042,11 @@ static void App_PrintKeys(void)
          (double)FOC_POS_DEFAULT_TM_S);
     LOGD("[MAIN] Keys: v=verbose log(25ms)  w=VOFA wave on/off  A=PWM idle-off @target\r\n");
     LOGD("[MAIN] Keys: ]/ [ = torque band +/-0.1A   }/ { = speed band +/-20 deg/s\r\n");
+    LOGD("[MAIN] Keys: >/< = approach damp x +/-0.25   ./ , = approach iq cap +/-0.05A   :/ ; = tail kick cap +/-0.05A\r\n");
+    LOGD("[MAIN] appr tunable: damp=%.2fx iq=%.2fA tail=%.2fA\r\n",
+         (double)FOC_App_GetApproachDampMult(),
+         (double)FOC_App_GetApproachIqMax(),
+         (double)FOC_App_GetTailIqMax());
     LOGD("[MAIN] Band now: torque=%.2fA (max %.2f) speed=%.0f deg/s\r\n",
          FOC_App_GetTorque(), (double)FOC_APP_TORQUE_MAX_A, FOC_App_GetSpeed());
     LOGD("[ANG] idx,motor,state,hall,synced,elec_deg,mech_deg,erpm\r\n");

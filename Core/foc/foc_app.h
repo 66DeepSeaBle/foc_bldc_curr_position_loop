@@ -133,6 +133,17 @@ float   FOC_App_GetIqLimitTrim(void);
 float   FOC_App_GetIqLimitDamp(void);
 float   FOC_App_GetIqLimitKick(void);
 
+/* ★ 2026-12-06i 运行时调参 —— 只影响定时轨迹的逼近/收尾段, 免烧录。
+   approach_damp: 逼近段阻尼倍率(默认 3.00×, 范围 1.00~5.00)
+   approach_iq  : 逼近段"只破一格"驱动侧上限(默认 1.30A, 范围 0.60~3.00)
+   tail_iq      : 收尾踢驱动侧上限(默认 1.30A, 范围 0.60~3.00) */
+void    FOC_App_SetApproachDampMult(float mult);
+float   FOC_App_GetApproachDampMult(void);
+void    FOC_App_SetApproachIqMax(float amp_a);
+float   FOC_App_GetApproachIqMax(void);
+void    FOC_App_SetTailIqMax(float amp_a);
+float   FOC_App_GetTailIqMax(void);
+
 /* 取走上一段定时轨迹的客观指标(主循环调, 读即清)。返回 1 = 有新数据。
    max_tv   : 本次最大跟踪误差(参考−实际)    单位 0.001°
    max_iq   : 本次最大 |Iqref|              单位 0.001A

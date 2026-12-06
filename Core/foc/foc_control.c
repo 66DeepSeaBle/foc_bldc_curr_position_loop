@@ -88,6 +88,8 @@ typedef struct {
     int32_t   pos_soft_sect0;
     float     pos_soft_start_deg;
     uint32_t  pos_soft_tick;
+    uint32_t  pos_tail_brake_end;   /* ★ 收尾踢之后的刹车脉冲截止 tick(0=无) */
+    uint32_t  pos_tail_edge;        /* ★ 收尾踢开始时的霍尔边沿 tick(0=当前没在踢) */
     float     pos_tgt_seen;
     float     pos_v_cmd;
     float     pos_v_sect;
@@ -204,6 +206,8 @@ static FOC_Priv_t s_priv[CFG_MOTOR_NUM];
 #define s_pos_soft_sect0       (s_priv[mi].pos_soft_sect0)
 #define s_pos_soft_start_deg   (s_priv[mi].pos_soft_start_deg)
 #define s_pos_soft_tick        (s_priv[mi].pos_soft_tick)
+#define s_pos_tail_brake_end   (s_priv[mi].pos_tail_brake_end)
+#define s_pos_tail_edge        (s_priv[mi].pos_tail_edge)
 #define s_pos_tgt_seen         (s_priv[mi].pos_tgt_seen)
 #define s_pos_v_cmd            (s_priv[mi].pos_v_cmd)
 #define s_pos_v_sect           (s_priv[mi].pos_v_sect)
@@ -1491,8 +1495,9 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
      ⇒ 4.0 已经把穿越频率推到观测器带宽上, 阻尼项会从"比例阻尼"退化成
        4~6Hz 的振荡(那正是"抖动"本身), 得不偿失。
      想要更大的刹车权限, 正确的下一步是抬 POS_TM_OBS_WO_RAD_S(30 → 45),
-     用观测器相位裕度去换, 而不是单纯乘增益。 */
-#define POS_TM_DAMP_TAIL_MULT   3.0f
+     用观测器相位裕度去换, 而不是单纯乘增益。
+    ★ 2026-12-06i: 改成**运行时可用按键调**(' < ' / ' > '), 见 FOC_App_SetApproachDampMult。 */
+#define POS_TM_DAMP_TAIL_DEF_MULT   3.0f
 #define POS_TM_K_DEG_S2_PER_A   10000.0f  /* 实测 1A ≈ 10000°/s² */
 #define POS_TM_OBS_WO_RAD_S     30.0f     /* 速度观测器带宽(rad/s) ⇒ 滞后 ~33ms */
 #define POS_TM_OBS_VMAX_DEG_S   2000.0f   /* 观测速度限幅 */
@@ -1685,8 +1690,49 @@ static void FOC_Priv_Reset(uint8_t mi)
  * ⚠ 不要降到 1.15A 以下 —— 那就永远踢不动, 残差会一直挂在一个齿距的量级上,
  *   最后靠 POS_SOFT_* 爬行(1.30~2.00A)去补, 反而更慢更响。
  * 刹车方向(电流与运动反向)完全不受这条限制, 仍可到 POS_DAMP_MAX_A。
+ * ★ 2026-12-06i: 改成**运行时可用按键调**(' ; ' / ' : '), 见 FOC_App_SetTailIqMax。
  * -------------------------------------------------------------------------- */
-#define POS_TM_TAIL_IQ_MAX_A    1.30f
+#define POS_TM_TAIL_IQ_MAX_DEF_A    1.30f
+/* ★★★ 2026-12-06i 逼近段"只破一格"限流 -----------------------------------------
+ * 背景(fw 2026-12-06h, 目标 90°):
+ *     t=32185  Pos=73.46 err=+16.54 Iqref=0.52 ff=0.35 tr=0.17 tm=5
+ *     t=32297  Pos=73.33 err=+16.67 Iqref=1.60 ff=0.91 tr=0.73 tm=9   ← vsp=-138
+ *              [TM] done: max|Iqref|=1.88A drive=2.25A
+ *              idle-off @Pos=97.28                     ← 一步滑过 23.95°(1.55 个齿)
+ * 关键证据: 那一刻 Iqref = 1.60A **高于** POS_TM_TAIL_IQ_MAX_DEF_A(1.30A)
+ *   ⇒ 收尾踢根本没参与(hw≠2), 是**逼近段**的 ff+trim+damp 自己给的力。
+ *   驱动侧限流因为"掉队 16.7° > POS_TM_DRIVE_BOOST_DEG(10°)"被放开到 2.25A。
+ * 做法: 逼近段(减速结束之后)只要误差还在 ~1.5 个齿距(23°)以内, 就把**驱动
+ *   方向**的合成电流压到"刚好破黏"的 1.30A:
+ *     · 1.30A > 实测破静摩擦 1.15A ⇒ 仍然推得动;
+ *     · 多余的力不给 ⇒ 破黏那一下的冲量只够"掰开一格", 不会带着速度滑 1.5 格;
+ *     · 刹车方向(与 s_tm_sgn 反向)完全不受限, 阻尼照样能到 POS_TM_DAMP_MAX_A。
+ * ⚠ 只限"往前推", 一旦转子越过参考、需要往回拉, 这一条立刻失效 —— 这是
+ *   故意的不对称: 齿槽吃驱动不吃刹车(见 cal18 的注释)。
+ * ★ 2026-12-06i: 运行时可用按键调(' < ' / ' > '), 见 FOC_App_SetApproachIqMax。
+ * -------------------------------------------------------------------------- */
+#define POS_TM_APPROACH_IQ_MAX_DEF_A  1.30f
+#define POS_TM_APPROACH_GUARD_DEG     23.0f   /* ≈1.5 个齿距(15.47°) */
+/* ★★★ 2026-12-06i 收尾踢"见霍尔边沿即收手 + 反打一脚刹车" ----------------------
+ * 背景(fw 2026-12-06h, 目标 135°):
+ *     t=40559  Pos=149.21 err=-14.21 vsp=-70 tm=8
+ *     t=40693  Pos=149.53 err=-14.53 vsp=-0  tm=8   ← 卡在齿里, 开始踢
+ *              [TM] done: max|tv|=42.9 drive=3.00A
+ *              idle-off @Pos=132438                  ← 267ms 内走了 17.1°, 冲过 2.56°
+ * 为什么压幅值(1.89 → 1.30A)只把 17.67° 改善到 17.10°:
+ *   **过冲距离由"冲量"决定, 不只由力决定**。1.30A(13000°/s²)在破黏之后仍会
+ *   一直加速, 直到霍尔给出边沿、hw 退回 0 才松手; 松手时转子已经有 400~500°/s
+ *   的速度, 而观测速度 vobs 滞后 ~33ms ⇒ 阻尼来不及刹 ⇒ 靠惯性再滑 8~9°。
+ * 做法(两步):
+ *   ① 收手: 踢出去之后记住当时的边沿 tick; 一旦出现**新的边沿**就立刻结束踢
+ *      (原本就是靠 POS_TM_TAIL_STALL_TICKS 的 100ms 门间接做到, 这里显式化);
+ *   ② 反打一脚刹车: 收手后的 POS_TM_TAIL_BRAKE_TICKS 内强制反向给
+ *      POS_TM_TAIL_BRAKE_A, 把惯性吃掉。
+ * ⚠ POS_TM_TAIL_BRAKE_A 必须**小于破静摩擦(1.15A)**: 这样它只能"把在动的
+ *   转子刹住", 一旦停住就再也推不动 ⇒ 不会反方向又弹回去一个齿槽。
+ * -------------------------------------------------------------------------- */
+#define POS_TM_TAIL_BRAKE_A        0.70f
+#define POS_TM_TAIL_BRAKE_TICKS    (60U * FOC_TICKS_PER_MS)
 /* ★ 2026-12-06: 上一版曾试过 8.0 → 6.0(想修"卡在 6.74°"), 实测**不该降**:
    1.45A 静摩擦脉冲在 6~8° 处同样会把转子甩过一整个齿槽(15.47°), 反而更差。
    6~8° 这种"半个齿距"以内的残差, 正确做法是**静默接受**(见 POS_ACCEPT_BAND_DEG
@@ -2203,6 +2249,11 @@ static float s_trim_cap      = POS_TM_P_TRIM_DEF_A;   /* 位置微调上限(A) *
 static float s_kick_cap      = POS_KICK_DEF_A;        /* 破黏脉冲电流(A) */
 static float s_vmax_deg_s    = POS_VMAX_DEF_DEG_S;    /* 巡航速度上限(机械°/s) */
 static float s_accmax_deg_s2 = POS_ACC_DEF_DEG_S2;    /* 峰值加速度上限(°/s²) */
+/* ★ 2026-12-06i: 下面三个原来都是编译期常量, 现在改成运行时可用按键调,
+   免得为一次小改动反复烧录。默认值 = 曾经在日志里验证过的取值。 */
+static float s_appr_damp_mult = POS_TM_DAMP_TAIL_DEF_MULT;   /* 逼近段阻尼倍率(×) */
+static float s_appr_iq_max    = POS_TM_APPROACH_IQ_MAX_DEF_A;/* 逼近段驱动侧上限(A) */
+static float s_tail_iq_max    = POS_TM_TAIL_IQ_MAX_DEF_A;    /* 收尾踢驱动侧上限(A) */
 
 #undef  POS_IQ_CAP_A
 #define POS_IQ_CAP_A            (s_iq_cap_a)
@@ -2870,7 +2921,7 @@ static void FOC_PosTrajLaw(FOC_Control_t *foc, float err, float pos_now_deg,
                            A2e/cal18 的教训):
                              ① 逼近段(减速结束之后)的前馈按"落后参考多少"线性缩放:
                                 追平(verr→0)时连续降到 0, 不再推着它冲过齿槽;
-                             ② 逼近段阻尼放大 POS_TM_DAMP_TAIL_MULT 倍, 给刹车足够权限。
+                             ② 逼近段阻尼放大 POS_TM_DAMP_TAIL_DEF_MULT 倍, 给刹车足够权限。
                            期望(按日志数值): Iqref 从 +0.47A 变成约 -0.5A,
                            冲过齿槽的 15.48° 应降到 5° 上下。------------------------- */
                         if (t > (ta + tc + td)) {
@@ -2887,7 +2938,7 @@ static void FOC_PosTrajLaw(FOC_Control_t *foc, float err, float pos_now_deg,
                             if (hw == 0U) {
                                 iq_f *= lag;
                             }
-                            damp_gain *= POS_TM_DAMP_TAIL_MULT;
+                            damp_gain *= s_appr_damp_mult;
                         }
                         /* ② 位置微调(弹簧): 有权限驱动也**有权限刹车** */
                         trim = POS_TM_P_TRIM_A_PER_DEG * verr;
@@ -2933,14 +2984,48 @@ static void FOC_PosTrajLaw(FOC_Control_t *foc, float err, float pos_now_deg,
                                     s_tm_iq = ts * cap;
                                 } }
                         }
-                        /* ⑤ 收尾踢(hw==2)的总电流单独限幅 —— 见 POS_TM_TAIL_IQ_MAX_A。
+                        /* ⑤ 收尾踢(hw==2)的总电流单独限幅 —— 见 POS_TM_TAIL_IQ_MAX_DEF_A。
                            只压"沿运动方向推"的那一侧; 刹车侧不限制。 */
                         if (hw == 2U) {
                             float ts  = (float)s_tm_sgn;
-                            float lim = POS_TM_TAIL_IQ_MAX_A;
+                            float lim = s_tail_iq_max;
                             if (lim > s_iq_cap_a) { lim = s_iq_cap_a; }
                             if ((ts * s_tm_iq) > lim) {
                                 s_tm_iq = ts * lim;
+                            }
+                        }
+                        /* ⑥ 逼近段"只破一格"限流 —— 见 POS_TM_APPROACH_IQ_MAX_DEF_A。
+                           与上面的 ⑤ 的区别: ⑤ 只管收尾踢(hw==2); 这一条管**整个
+                           逼近段**, 因为实测证明 1.5 个齿距的滑齿也可以在
+                           hw==0 的普通逼近里发生。 */
+                        if ((t > (ta + tc + td)) &&
+                            (fabsf(verr) < POS_TM_APPROACH_GUARD_DEG)) {
+                            float ts  = (float)s_tm_sgn;
+                            float lim = s_appr_iq_max;
+                            if (lim > s_iq_cap_a)    { lim = s_iq_cap_a; }
+                            if ((ts * s_tm_iq) > lim) {
+                                s_tm_iq = ts * lim;
+                            }
+                        }
+                        /* ⑦ 收尾踢"见霍尔边沿即收手 + 反打一脚刹车"
+                           —— 见 POS_TM_TAIL_BRAKE_A / POS_TM_TAIL_BRAKE_TICKS。 */
+                        if (hw == 2U) {
+                            s_pos_tail_edge = foc->hall.edge_tick;
+                        } else if (s_pos_tail_edge != 0U) {
+                            if (foc->hall.edge_tick != s_pos_tail_edge) {
+                                /* 踢出去之后转子动了 ⇒ 记下刹车脉冲的截止时刻 */
+                                s_pos_tail_brake_end = foc->tick
+                                                     + POS_TM_TAIL_BRAKE_TICKS;
+                            }
+                            s_pos_tail_edge = 0U;
+                        }
+                        if (s_pos_tail_brake_end != 0U) {
+                            if (foc->tick < s_pos_tail_brake_end) {
+                                float br = POS_TM_TAIL_BRAKE_A;
+                                if (br > s_iq_cap_a) { br = s_iq_cap_a; }
+                                s_tm_iq = -(float)s_tm_sgn * br;
+                            } else {
+                                s_pos_tail_brake_end = 0U;
                             }
                         }
                         s_tm_dbg_verr = verr;
@@ -4490,6 +4575,8 @@ void FOC_Control_SetPosTarget(FOC_Control_t *foc, float target_deg)
     s_pos_iq_prev        = 0.0f;
     s_pos_esc_stalled    = 0U;
     s_pos_brake_end      = 0U;
+    s_pos_tail_edge      = 0U;     /* 收尾踢/刹车脉冲不许跨目标残留 */
+    s_pos_tail_brake_end = 0U;
     s_pos_err_sign       = 0;
     s_pos_err_flip_tick  = 0U;
     s_pos_hold           = 0U;     /* 新目标 ⇒ 退出到位死区 */
@@ -5144,6 +5231,36 @@ float FOC_App_GetIqLimitDrive(void) { return s_iq_drive_cap; }
 float FOC_App_GetIqLimitTrim(void)  { return s_trim_cap; }
 float FOC_App_GetIqLimitDamp(void)  { return s_tm_damp_cap; }
 float FOC_App_GetIqLimitKick(void)  { return s_kick_cap; }
+
+/* ★ 2026-12-06i 运行时调参(按键可调, 免烧录)
+   三个都只影响"定时轨迹"这一段, 与 band(总电流上限)无关; 上限/下限只是
+   防止按键连点打出无意义的数值。 */
+void FOC_App_SetApproachDampMult(float mult)
+{
+    if (!(mult > 1.0f)) { mult = 1.0f; }
+    if (mult > 5.0f)    { mult = 5.0f; }
+    s_appr_damp_mult = mult;
+}
+
+float FOC_App_GetApproachDampMult(void) { return s_appr_damp_mult; }
+
+void FOC_App_SetApproachIqMax(float amp_a)
+{
+    if (!(amp_a > 0.60f)) { amp_a = 0.60f; }
+    if (amp_a > 3.00f)    { amp_a = 3.00f; }
+    s_appr_iq_max = amp_a;
+}
+
+float FOC_App_GetApproachIqMax(void) { return s_appr_iq_max; }
+
+void FOC_App_SetTailIqMax(float amp_a)
+{
+    if (!(amp_a > 0.60f)) { amp_a = 0.60f; }
+    if (amp_a > 3.00f)    { amp_a = 3.00f; }
+    s_tail_iq_max = amp_a;
+}
+
+float FOC_App_GetTailIqMax(void) { return s_tail_iq_max; }
 
 /* ★ 2026-10-25 上层轮询用的只读查询 */
 float FOC_App_GetPos(uint8_t mot)
