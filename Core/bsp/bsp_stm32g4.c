@@ -251,14 +251,18 @@ void BSP_PWM_Off(uint8_t mot)
  * ========================================================================== */
 void BSP_ADC_StartCurrentSampling(uint8_t mot)
 {
-    /* 注入通道(相电流)用中断方式在 20kHz 触发, 回调里跑 FOC 控制环。
-       电机 A: ADC1(U1) + ADC2(V1 + 占位)   电机 B: ADC4(V2) + ADC5(占位 + W2) */
+    /* 注入通道(相电流)由 PWM 定时器的 OC4REF 触发, 回调里跑 FOC 控制环。
+       电机 A: ADC1(U1, 无中断) + ADC2(V1 + 占位, 中断)
+       电机 B: ADC4(V2, 无中断) + ADC5(占位 + W2, 中断)
+       ★ 只有"带 2 个 rank 的那片"开中断: 它必定后完成, 此时伙伴 ADC(1 个 rank)
+         的结果已经躺在 JDR1 里, 直接读即可(读即清 JEOC)。这样每拍少 2 次
+         HAL_ADC_IRQHandler + 回调派发 —— IDLE 空转时省下的就是这一块。 */
     if (mot == BSP_MOTOR_B) {
-        HAL_ADCEx_InjectedStart_IT(&CFG_ADC_B_HANDLE_W);
-        HAL_ADCEx_InjectedStart_IT(&CFG_ADC_B_HANDLE_V);
+        (void)HAL_ADCEx_InjectedStart(&CFG_ADC_B_HANDLE_V);      /* ADC4: 数据源, 无中断 */
+        (void)HAL_ADCEx_InjectedStart_IT(&CFG_ADC_B_HANDLE_W);   /* ADC5: 跑控制环 */
     } else {
-        HAL_ADCEx_InjectedStart_IT(&CFG_ADC_A_HANDLE_U);
-        HAL_ADCEx_InjectedStart_IT(&CFG_ADC_A_HANDLE_V);
+        (void)HAL_ADCEx_InjectedStart(&CFG_ADC_A_HANDLE_U);      /* ADC1: 数据源, 无中断 */
+        (void)HAL_ADCEx_InjectedStart_IT(&CFG_ADC_A_HANDLE_V);   /* ADC2: 跑控制环 */
         /* 规则通道(母线电压), 仅使能, 由 BSP_ADC_ReadVbusVolts 软件触发 */
         HAL_ADC_Start(&CFG_ADC_A_HANDLE_U);
     }
@@ -316,18 +320,22 @@ uint16_t BSP_ADC_GetVbusRaw(void)
 /* ==========================================================================
  * 数字霍尔引脚
  * ========================================================================== */
+/* 直接读 IDR(与 HAL_GPIO_ReadPin 完全等价): HAL 那个是跨文件的非内联函数,
+   每拍 3 次调用 ×2 电机 = 6 次/拍, 在 10kHz 空转时纯属白花的开销。 */
+#define HALL_LVL(port, pin)   ((((port)->IDR & (pin)) != 0U) ? 1U : 0U)
+
 uint8_t BSP_Hall_ReadSector(uint8_t mot, uint8_t *u, uint8_t *v, uint8_t *w)
 {
     uint8_t hu, hv, hw;
 
     if (mot == BSP_MOTOR_B) {
-        hu = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_B_U_PORT, CFG_HALL_B_U_PIN);
-        hv = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_B_V_PORT, CFG_HALL_B_V_PIN);
-        hw = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_B_W_PORT, CFG_HALL_B_W_PIN);
+        hu = HALL_LVL(CFG_HALL_B_U_PORT, CFG_HALL_B_U_PIN);
+        hv = HALL_LVL(CFG_HALL_B_V_PORT, CFG_HALL_B_V_PIN);
+        hw = HALL_LVL(CFG_HALL_B_W_PORT, CFG_HALL_B_W_PIN);
     } else {
-        hu = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_A_U_PORT, CFG_HALL_A_U_PIN);
-        hv = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_A_V_PORT, CFG_HALL_A_V_PIN);
-        hw = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_A_W_PORT, CFG_HALL_A_W_PIN);
+        hu = HALL_LVL(CFG_HALL_A_U_PORT, CFG_HALL_A_U_PIN);
+        hv = HALL_LVL(CFG_HALL_A_V_PORT, CFG_HALL_A_V_PIN);
+        hw = HALL_LVL(CFG_HALL_A_W_PORT, CFG_HALL_A_W_PIN);
     }
 
     if (u) *u = hu;
@@ -665,16 +673,15 @@ uint8_t BSP_WaveTimer_Start(void)
  * ========================================================================== */
 
 /* 相电流采样完成。每台电机由同一个 PWM 定时器的 OC4REF 同时触发两片 ADC:
-     · 电机 A: ADC1(1 rank = U1) 先回, ADC2(2 rank, rank1 = V1) 后回
-     · 电机 B: ADC4(1 rank = V2) 先回, ADC5(2 rank, rank2 = W2) 后回
-   后者完成时本电机需要的两相都到齐 ⇒ 在该回调里跑对应电机的 20kHz 控制环。
+     · 电机 A: ADC1(1 rank = U1, 无中断) 先完成; ADC2(2 rank, rank1 = V1) 后完成
+     · 电机 B: ADC4(1 rank = V2, 无中断) 先完成; ADC5(2 rank, rank2 = W2) 后完成
+   后完成的那片必定晚一个 rank 的时间 ⇒ 到这里伙伴 ADC 的 JDR1 一定已就绪,
+   直接读它的寄存器即可(ST 规定读 JDRx 会清对应的 JEOC 标志)。
    另一个 rank 是时序占位(见 board_config.h), 数值直接丢弃。 */
 void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
 {
-    if (hadc->Instance == CFG_ADC_A_HANDLE_U.Instance) {
-        s_adc_raw[BSP_MOTOR_A].iu_raw =
-            (uint16_t)HAL_ADCEx_InjectedGetValue(&CFG_ADC_A_HANDLE_U, ADC_INJECTED_RANK_1);
-    } else if (hadc->Instance == CFG_ADC_A_HANDLE_V.Instance) {
+    if (hadc->Instance == CFG_ADC_A_HANDLE_V.Instance) {
+        s_adc_raw[BSP_MOTOR_A].iu_raw = (uint16_t)CFG_ADC_A_HANDLE_U.Instance->JDR1;
         s_adc_raw[BSP_MOTOR_A].iv_raw =
             (uint16_t)HAL_ADCEx_InjectedGetValue(&CFG_ADC_A_HANDLE_V, ADC_INJECTED_RANK_1);
         {
@@ -682,10 +689,8 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
             App_OnCurrentSample(BSP_MOTOR_A);   /* U1+V1 都到齐了 ⇒ 跑控制环 */
             BSP_Prof_RecordIsr(DWT->CYCCNT - t0);
         }
-    } else if (hadc->Instance == CFG_ADC_B_HANDLE_V.Instance) {
-        s_adc_raw[BSP_MOTOR_B].iv_raw =
-            (uint16_t)HAL_ADCEx_InjectedGetValue(&CFG_ADC_B_HANDLE_V, ADC_INJECTED_RANK_1);
     } else if (hadc->Instance == CFG_ADC_B_HANDLE_W.Instance) {
+        s_adc_raw[BSP_MOTOR_B].iv_raw = (uint16_t)CFG_ADC_B_HANDLE_V.Instance->JDR1;
         s_adc_raw[BSP_MOTOR_B].iw_raw =
             (uint16_t)HAL_ADCEx_InjectedGetValue(&CFG_ADC_B_HANDLE_W, ADC_INJECTED_RANK_2);
         {

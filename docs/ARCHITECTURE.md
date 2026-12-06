@@ -10,9 +10,9 @@
 | 项 | 值 |
 |---|---|
 | 目标芯片 | STM32G474RBT3，170 MHz（HSE 8 MHz → PLL N=85/P=2），**双电机 FOC** |
-| 控制频率 | **20 kHz**（= PWM 频率，中心对齐：电机 A = TIM1，电机 B = TIM8） |
+| 控制频率 | **10 kHz**（= PWM 频率，中心对齐：电机 A = TIM1，电机 B = TIM8；ARR=8499）<br>20 kHz 是单电机实测基线（tag `dual-20k-known-good`），双机同时闭环需 2×28 µs > 50 µs，故降到 10 kHz |
 | 电机通道 | A: TIM1/ADC1+2/OPAMP1(U1)+2(V1)/霍尔 TIM2；B: TIM8/ADC4+5/OPAMP6(V2)+5(W2)/霍尔 TIM5 |
-| 位置律频率 | **10 kHz**（`POS_LAW_DIV = 2`，见 6.3） |
+| 位置律频率 | **10 kHz**（`POS_LAW_DIV = 1`，见 6.3） |
 | 位置反馈 | 3 路数字霍尔，6 扇区，4 对极 ⇒ 1 扇区 = **15.467° 机械** |
 | 电流采样 | 0.01 Ω 采样电阻 + 内部 PGA ×8 ⇒ **0.080 V/A ⇒ 10.07 mA/LSB** |
 | 代码规模 | `Core/` 下 22 个 .c，共约 **8 750 行**（含 CMSIS/HAL 样板约 560 行）；其中 `foc_control.c` 占 3 872 行 |
@@ -126,10 +126,10 @@
 
 这个程序只有三个"心脏"，其它都是它们的旁观者。
 
-### 3.1 20 kHz —— 唯一实时路径
+### 3.1 控制中断 —— 唯一实时路径
 
 ```
-电机 A: TIM1（中心对齐，ARR=4249）        电机 B: TIM8（同参数）
+电机 A: TIM1（中心对齐，ARR=8499 ⇒ 10 kHz）  电机 B: TIM8（同参数）
    │  计数器下降经过 CCR4 = 98.85% × ARR      │
    ▼                                          ▼
 OC4REF 上升沿 ──► TIM1 TRGO                OC4REF 上升沿 ──► TIM8 TRGO
@@ -285,29 +285,29 @@ while (1) App_Loop()                               [app.c:1162]
 
 ## 6. 三个环
 
-### 6.1 电流环 —— 20 kHz
+### 6.1 电流环 —— 每拍（10 kHz）
 
 `CurrentLoop_Update()` → 两个独立 PI（`pid_d` / `pid_q`），输出限幅 `vlim`（占空比量）。
 
 **注意 `torque_dir` 的处理**：方向修正在**指令侧**做（`iq_cmd = iq_ref × torque_dir`），
 反馈保持正常负反馈。取反反馈会变正反馈，q 轴电流跑飞。
 
-### 6.2 速度环 —— 20 kHz
+### 6.2 速度环 —— 每拍（10 kHz）
 
 `SpeedLoop_Update()` 里除了 PI 还有：
 - 指令斜坡（`ramp_rate_erpm_s`）
 - `iq_max_normal` ↔ `iq_max_zone` 的限幅切换（稳定后降限幅）
 
-### 6.3 位置环 —— **10 kHz**（`POS_LAW_DIV = 2`）
+### 6.3 位置环 —— **10 kHz**（`POS_LAW_DIV = 1`，20 kHz 基线下是 2）
 
 `FOC_DoPositionLoop()` 内部按 1.3 的顺序分成三段：
 
 ```
-PRE 段（每拍 20kHz）
+PRE 段（每拍）
     FOC_UpdateAngle()      ← 角度观测器，Park 角度必须每拍更新
     动/静判定、看门狗、跳变检测
         │
-        ▼  分频门（每 2 拍放行一次，dt_s ×= POS_LAW_DIV）
+        ▼  分频门（每 POS_LAW_DIV 拍放行一次，dt_s ×= POS_LAW_DIV）
 LAW 段（10 kHz）—— 全部在 foc_control.c 的 POS_TM_* 宏区
     ① 定时轨迹 4 段：加速 2/9 + 匀速 3/9 + 减速 2/9 + 逼近 2/9
     ② 摩擦前馈  ff = Stribeck(FRIC_STATIC 1.45A, FRIC_SLIDE 0.35A)
@@ -316,8 +316,11 @@ LAW 段（10 kHz）—— 全部在 foc_control.c 的 POS_TM_* 宏区
     ⑤ 输出 iq_ref
         │
         ▼
-CUR 段（每拍 20kHz）  FOC_UpdateCurrent()  ← 见第 4 章
+CUR 段（每拍）  FOC_UpdateCurrent()  ← 见第 4 章
 ```
+
+> `POS_LAW_DIV` 与拍频必须配套改：20 kHz + DIV=2 与 10 kHz + DIV=1 都是
+> "位置律 10 kHz / dt=100 µs"，两种组合等价。
 
 **踩过的坑（别重复）**：
 - `POS_LAW_DIV = 2` ⇒ 位置律心跳是 10 kHz，**不是** ADC tick。按"位置律心跳"累加的
@@ -431,10 +434,20 @@ extern const Sensor_Driver_t g_sensor;   /* 由 CFG_SENSOR_TYPE 编译期二选�
 > 已验证：M2 早期用 OPAMP4/5/6 当 U2/V2/W2（其实是 W1/W2/V2），U 那一路读到的是
 > 停转的 M1 的电流（≈0），于是 β 轴反号 → 电流环正反馈 → 报过流。
 
-### 9.4 改 PWM 频率
+### 9.4 改 PWM / 控制频率
 
-`foc_types.h: FOC_CTRL_HZ` + `tim.c: TIM_PWM_ARR = 170e6/(2·f) − 1`。
-两处必须同步；`CCR4` 会自动跟着 `ARR` 走（已修）。改完核对 `[PROF]` 里的 `load=`。
+两处必须同步：
+
+1. `foc_types.h: FOC_CTRL_HZ`（时间常数全部由它派生，`FOC_CTRL_HZ` 必须是 1000 的整数倍）
+2. `tim.c: TIM_PWM_ARR = 170e6/(2·f) − 1`
+   （20 kHz→4249，12.5 kHz→6799，**10 kHz→8499**）
+3. `foc_control.c: POS_LAW_DIV` —— 位置律频率 = `FOC_CTRL_HZ / POS_LAW_DIV`，
+   基线是 10 kHz：`20k+DIV2` 与 `10k+DIV1` 等价
+
+`CCR4` 会自动跟着 `ARR` 走（已修）；死区 85 拍是定时器时钟数，与 `ARR` 无关。
+改完核对 `[PROF]` 的 `load=`：
+单电机运动 20 kHz 实测 avg≈28 µs / 峰值 41 µs，**两路同时闭环需 2×28 > 50 µs**，
+所以双机同时跑必须 ≤12.5 kHz；10 kHz 下两路平均约 56%、峰值 82 µs（周期 100 µs）。
 
 ---
 
@@ -456,11 +469,11 @@ extern const Sensor_Driver_t g_sensor;   /* 由 CFG_SENSOR_TYPE 编译期二选�
 ### 10.2 `[PROF]` 怎么读
 
 ```
-FOC@20k  load=54.4%  avg=27.4us max=38.7us    ← 整个 20kHz 中断
+FOC@10k  load=54.4%  avg=27.4us max=38.7us    ← 整个控制中断（周期 100us）
 VOFA@1k  load=1.7%   avg=17.3us max=48.5us    ← TIM6 组帧
 ANG      avg=3.02us                            ← FOC_UpdateAngle
 PRE      avg=7.05us                            ← 分频门之前
-LAW      avg=11.8us                            ← 外层位置律（10kHz，所以 avg 看着低）
+LAW      avg=11.8us                            ← 外层位置律（10kHz）
 CUR      avg=9.5us                             ← Clarke/Park/PI/逆Park/SVPWM
 idle=43%                                       ← CPU 空闲
 ```

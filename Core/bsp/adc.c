@@ -303,16 +303,13 @@ void HAL_ADC_MspInit(ADC_HandleTypeDef* adcHandle)
       __HAL_RCC_ADC345_CLK_ENABLE();
     }
 
-    if(adcHandle->Instance==ADC4)
-    {
-      HAL_NVIC_SetPriority(ADC4_IRQn, 0, 0);
-      HAL_NVIC_EnableIRQ(ADC4_IRQn);
-    }
-    else
-    {
-      HAL_NVIC_SetPriority(ADC5_IRQn, 0, 0);
-      HAL_NVIC_EnableIRQ(ADC5_IRQn);
-    }
+    /* ★ ADC1 / ADC4 都只有 1 个注入 rank, 必定早于同组的 ADC2 / ADC5 完成,
+       它们纯粹是数据源, **不使能中断** ⇒ 省掉每拍 2 次 HAL 中断入口。
+       它们的 JDR1 在伙伴 ADC 的回调里直接读(读即清 JEOC), 见
+       bsp_stm32g4.c 的 HAL_ADCEx_InjectedConvCpltCallback。
+       ADC4_IRQn 因此不再使能(stm32g4xx_it.c 里也没有 ADC4_IRQHandler 了)。 */
+    HAL_NVIC_SetPriority(ADC5_IRQn, 0, 0);
+    HAL_NVIC_EnableIRQ(ADC5_IRQn);
   }
 }
 

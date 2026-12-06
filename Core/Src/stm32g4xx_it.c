@@ -220,15 +220,16 @@ void DMA1_Channel1_IRQHandler(void)
 
 /**
   * @brief This function handles ADC1 and ADC2 global interrupt.
-  * @note  电机 A: ADC1(rank1=U) 先完成, ADC2(rank1=V, rank2=W) 后完成;
-  *        控制环在 ADC2 的回调里跑(见 bsp_stm32g4.c)。
+  * @note  电机 A: ADC1(rank1=U1) 只有 1 个 rank, 必定先完成, 且**不使能中断**
+  *        (ADC1 纯粹是数据源) ⇒ 它的 JDR1 在 ADC2 的回调里直接读(读即清 JEOC)。
+  *        所以这里不需要也不应该再调 HAL_ADC_IRQHandler(&hadc1): 每拍省一次
+  *        HAL 中断入口 + 回调派发(IDLE 空转时这是最大的一块固定开销)。
   */
 void ADC1_2_IRQHandler(void)
 {
   /* USER CODE BEGIN ADC1_2_IRQn 0 */
 
   /* USER CODE END ADC1_2_IRQn 0 */
-  HAL_ADC_IRQHandler(&hadc1);
   HAL_ADC_IRQHandler(&hadc2);
   /* USER CODE BEGIN ADC1_2_IRQn 1 */
 
@@ -236,18 +237,10 @@ void ADC1_2_IRQHandler(void)
 }
 
 /**
-  * @brief This function handles ADC4 global interrupt.
-  * @note  电机 B: ADC4 注入 rank1 = OPAMP6(W 相)。
-  */
-void ADC4_IRQHandler(void)
-{
-  HAL_ADC_IRQHandler(&hadc4);
-}
-
-/**
   * @brief This function handles ADC5 global interrupt.
-  * @note  电机 B: ADC5 注入 rank1/2 = OPAMP4(U) / OPAMP5(V);
-  *        两路到齐 ⇒ 在该回调里跑电机 B 的 20kHz 控制环。
+  * @note  电机 B: ADC5 注入 rank2 = OPAMP5(W2); 同组的 ADC4(rank1=V2) 只有
+  *        1 个 rank, 必定先完成且**不使能中断**(ADC4_IRQn 未使能),
+  *        它的 JDR1 在 ADC5 的回调里直接读。
   */
 void ADC5_IRQHandler(void)
 {

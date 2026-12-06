@@ -1169,7 +1169,7 @@ static void App_ReportProf(uint32_t now)
         uint32_t cur_avg = App_CycToUsX100(sp.cur_avg);
         uint32_t cur_max = App_CycToUsX100(sp.cur_max);
 
-        LOGD("[PROF] win=%lums | FOC@20k n=%lu load=%lu.%02lu%% tot=%lums avg=%lu.%02luus max=%lu.%02luus"
+        LOGD("[PROF] win=%lums | FOC@%luk n=%lu load=%lu.%02lu%% tot=%lums avg=%lu.%02luus max=%lu.%02luus"
              " | VOFA@1k n=%lu load=%lu.%02lu%% tot=%lums avg=%lu.%02luus max=%lu.%02luus"
              " | ANG n=%lu avg=%lu.%02luus max=%lu.%02luus"
              " | PRE n=%lu avg=%lu.%02luus max=%lu.%02luus"
@@ -1177,6 +1177,7 @@ static void App_ReportProf(uint32_t now)
              " | CUR n=%lu avg=%lu.%02luus max=%lu.%02luus"
              " | idle=%lu.%02lu%% | rttdrop=%lu rttbad=%lu\r\n",
              (unsigned long)(p.win_cycles / clk1000),
+             (unsigned long)(FOC_CTRL_HZ / 1000U),
              (unsigned long)p.isr_count,
              (unsigned long)(isr_pm / 100U), (unsigned long)(isr_pm % 100U),
              (unsigned long)(p.isr_cycles / clk1000),

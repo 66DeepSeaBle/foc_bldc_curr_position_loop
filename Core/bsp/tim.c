@@ -31,12 +31,12 @@ TIM_HandleTypeDef htim5;
 TIM_HandleTypeDef htim6;
 
 /* ==========================================================================
- * 20kHz 中心对齐 PWM 的公共配置(电机 A = TIM1, 电机 B = TIM8)
+ * 中心对齐 PWM 的公共配置(电机 A = TIM1, 电机 B = TIM8)
  * --------------------------------------------------------------------------
- * f = 170MHz / (2 * (Period+1))  ⇒  Period 4249 → 20000Hz
+ * f = 170MHz / (2 * (Period+1))  ⇒  ARR 8499 → 10000Hz, ARR 4249 → 20kHz
  * ★ 改频必须与 foc_types.h 的 FOC_CTRL_HZ 同步(见那里的说明)。
  * ========================================================================== */
-#define TIM_PWM_ARR  4249U
+#define TIM_PWM_ARR  8499U        /* 10kHz 双电机同时闭环; 20kHz 时为 4249 */
 
 static void TIM_PWM_CommonInit(TIM_HandleTypeDef *h, TIM_TypeDef *inst)
 {

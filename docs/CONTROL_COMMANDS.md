@@ -20,10 +20,10 @@
 ```
 ===== FOC Control System (dual motor) =====
 MCU: STM32G474RBT3, 170MHz
-PWM: 20kHz Center-Aligned, control loop: 20kHz, motors=2
+PWM: 10kHz Center-Aligned, control loop: 10kHz, motors=2
 [FW] build 2026-12-06 G474 dual-motor      ← ★ 判断烧的是哪一版只看这一行
 [FW] sensor=hall
-[FW] M1=TIM1/ADC1+2/OPAMP1-3/HALL PA15,PB3,PA9 | M2=TIM8/ADC5+4/OPAMP4-6/HALL PA0,PC12,PA2
+[FW] M1=TIM1/ADC1+2/OPAMP1(U1)+2(V1)/HALL PA15,PB3,PA9 | M2=TIM8/ADC4+5/OPAMP6(V2)+5(W2)/HALL PA0,PC12,PA2
 ```
 
 > ★ **双电机**：命令作用于"当前选中的电机"。开机默认 M1；按 **`x`** 在 M1/M2 之间切换，
@@ -412,7 +412,7 @@ FOC_Control_SetTorqueProbe(&g_foc, ±2.5f, 600);   /* ±2.5 A，600 ms */
 ### 6.4 `[PROF]` —— 中断负载
 
 ```
-FOC@20k  load=54.4%  avg=27.4us max=38.7us    ← 整个 20kHz 中断（周期只有 50us）
+FOC@10k  load=54.4%  avg=27.4us max=38.7us    ← 整个控制中断（周期 100us）
 VOFA@1k  load=1.7%   avg=17.3us               ← TIM6 组帧
 ANG      avg=3.02us                            ← 角度更新
 PRE      avg=7.05us                            ← 分频门之前
@@ -539,7 +539,7 @@ VOFA 是**非阻塞**发送：上一帧没发完，这一帧直接丢弃。
 ```
 1. 走到位，等 arr=1
 2. 按 'A' 关掉到位静音（默认是开的，po 会从 1 变 0）
-3. 啸叫消失 ⇒ 来自 PWM 载波（20 kHz）
+3. 啸叫消失 ⇒ 来自 PWM 载波（10 kHz）
    啸叫仍在 ⇒ 来自机械/电源/其它
 ```
 

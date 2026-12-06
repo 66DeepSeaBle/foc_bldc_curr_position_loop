@@ -1038,20 +1038,24 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
  * ⇒ **位置律那一大坨(几十个 if/else、观测器、爬行、冻结判定)占 20us**,
  *   而它的物理带宽只有 3Hz —— 根本没道理跑 20kHz。
  *
- * 现在把它降为 20kHz / POS_LAW_DIV = 10kHz（可改成 5kHz 用 4）。
- * **下面这些仍然保持 20kHz**（它们依赖 20kHz 的时间分辨率，不能降）:
+ * 现在把它降为 **控制拍频 / POS_LAW_DIV**。基线(20kHz + DIV=2)的位置律
+ * 实际跑在 10kHz、dt=100us；改到 10kHz 拍频后 DIV 必须同步改成 1，才能
+ * 保持"位置律 10kHz / dt 100us"这个已实测通过的行为不变。
+ * （想再省一半 CPU 可以把 DIV 改成 2 ⇒ 位置律 5kHz，物理带宽 3Hz 仍够，
+ *   但那是另一个变量，需要重新实测。）
+ * **下面这些仍然保持控制拍频**（它们依赖拍频的时间分辨率，不能降）:
  *   · FOC_UpdateAngle()      → 电流环的 Park 角度，必须每拍更新
  *   · 霍尔边沿计数 s_pos_win10_edges / s_pos_dir_run
  *   · 10ms 位置差分测速窗
  *   · s_pos_erpm_filt 低通（τ=12ms，降频会变成 24ms）
  *   · 100ms 扇区计数窗 / 跑飞保护 / 堆转看门狗
- * 跳过的拍只跑 FOC_UpdateCurrent()，iq_ref 沿用上一拍（电流环仍 20kHz）。
+ * 跳过的拍只跑 FOC_UpdateCurrent()，iq_ref 沿用上一拍（电流环仍每拍）。
  *
  * 所有 tick 计时器（POS_*_TICKS）不受影响 —— foc->tick 还是在
  * FOC_Control_Run 里每拍 +1。需要一键回到原行为: 改成 1U。
  * -------------------------------------------------------------------------- */
 #ifndef POS_LAW_DIV
-#define POS_LAW_DIV 2U
+#define POS_LAW_DIV 1U      /* 10kHz 拍频下 = 位置律也 10kHz(dt 100us, 与 20k/DIV2 等效) */
 #endif
 
 /* ★ cal26: 判定"已经滑走一个齿槽"的门限(机械°)。
@@ -1602,7 +1606,18 @@ static void FOC_Priv_Reset(uint8_t mi)
 
 
 
-#define POS_TM_DONE_DEG         3.0f     /* |err| 小于它 ⇒ 轨迹交由普通逻辑收尾 */
+#define POS_TM_DONE_DEG         0.5f     /* |err| 小于它 ⇒ 轨迹交由普通逻辑收尾
+                                          ★ 2026-12-06: 3.0 → 0.5(用户要求"最终位置更准")。
+                                          注意它的实际作用只是"何时停掉定时轨迹", 与
+                                          最终精度不是一一对应: 到位残差主要来自
+                                          **霍尔估计器在静止时的分辨力**(一个扇区
+                                          15.47°, 无边沿时位置估计冻住, 低于它的
+                                          误差环看不见也关不掉) + 齿槽摩擦死区。
+                                          实测 20kHz 基线: 45° 目标的残差是 0.52°,
+                                          180°/0° 是 0.00°, 360° 是 1.94° —— 也就是说
+                                          收到 0.5° 后, 原先落在 0.5~3° 的那几次会
+                                          一直等到 Tm+0.6s 超时才结束(多耗 0.6s),
+                                          读数不会更准。若嫌慢改回 3.0f 即可。 */
 #define POS_TM_TAIL_TICKS       (1500U * FOC_TICKS_PER_MS)  /* 收尾段最长再扰 1.5s */
 /* ★ cal19 新增两个量 */
 #define POS_TM_START_DEG        12.0f    /* 起步破黏窗口: 离起点不足它就给静摩擦 */
@@ -1638,6 +1653,19 @@ static void FOC_Priv_Reset(uint8_t mi)
    这正是 cal18/cal19 里记录过的“前馈方波 ⇒ 一冲一顿”老病，不能再犯。
    教训：**任何按“阈值”切换前馈强弱的写法都会退化成 bang-bang**，
    要么保持连续函数，要么别动。 */
+/* ★★★ 2026-12-06 收尾前馈的"堵转门" —— 专治 ±1.45A bang-bang
+ * --------------------------------------------------------------------------
+ * 上面 A2e 的教训是"不能放宽条件"。反过来的病还有另一种:
+ *   `t > Tm && |verr| > 8°` 在**转子只是抖了一个霍尔扇区**时也会翻转
+ *   (verr 的符号跟着估计位置跳 ±15.47°) ⇒ 1.45A 正推 → 冲过一个齿槽 →
+ *   verr 反号 → 1.45A 反推 → 冲回来 … 这就是"到位振动"。
+ * 修法: 只在**转子真的不动**(距上次霍尔边沿 > 100ms)时才允许打这颗静摩擦
+ *   脉冲。一旦打出去、转子动了, 必然产生霍尔边沿 ⇒ 门自动关上 100ms ⇒
+ *   方向不可能在 100ms 内翻两次 ⇒ 不再有 ±1.45A 方波。
+ *   注意这是**收紧**条件(只会让前馈变少/变断续), 与 A2e 的放宽方向相反,
+ *   不会重现 A2e 的失控; |verr| > 8° 的内层门限也保持不变。
+ * -------------------------------------------------------------------------- */
+#define POS_TM_TAIL_STALL_TICKS (100U * FOC_TICKS_PER_MS)
 #define POS_TM_END_QUIET_TICKS  (120U * FOC_TICKS_PER_MS) /* ★ cal30: 60→120ms 无霍尔边沿才结束
                                              等效“已慢于 **~129°/s**”—— 这是关键:
                                              60ms 只等效 <258°/s, 而实测到位余速
@@ -2807,11 +2835,17 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
                         if ((t < (ta * 1.5f)) &&
                             (fabsf(pos_now_deg - s_tm_deg0) < POS_TM_START_DEG)) {
                             hw = 1U;                              /* ② 起步破黏 */
-                        } else if ((t > Tm) && (fabsf(verr) > POS_TM_TAIL_FF_DEG)) {
+                        } else if ((t > Tm) &&
+                                   (fabsf(verr) > POS_TM_TAIL_FF_DEG) &&
+                                   ((foc->tick - foc->hall.edge_tick) >
+                                    POS_TM_TAIL_STALL_TICKS)) {
                             /* ③ 收尾掉队（2026-10-25 A2e 的“低速段放宽”已回退，
                                原因见 POS_TM_TAIL_FF_DEG 上面的回退记录）。
                                恢复原条件：整段 creep 跑完(t > Tm)才给静摩擦
-                               1.45A；`|verr| > 8°` 保留，T70 依旧安静。 */
+                               1.45A；`|verr| > 8°` 保留，T70 依旧安静。
+                               ★ 2026-12-06: 再加"转子确实停住"(无霍尔边沿
+                               >100ms)才打脉冲, 见 POS_TM_TAIL_STALL_TICKS ——
+                               避免扇区抖动让 ±1.45A 来回翻。 */
                             hw   = 2U;
                             v_ff = (verr >= 0.0f) ? 50.0f : -50.0f;
                         }
