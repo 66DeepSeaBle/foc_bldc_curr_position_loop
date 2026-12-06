@@ -33,7 +33,7 @@
 
 /* 固件版本标签: 开机打一次, 并跟着 [ADCR] 每秒打一次 —— 只截日志中段也能确认
    跑的是哪一版(反复吃过"烧的不是当前源码"的亏)。 */
-#define FW_BUILD_TAG  "2026-12-06i G474 dual 10k apprcap"
+#define FW_BUILD_TAG  "2026-12-06j G474 dual 10k verrbrake"
 
 /* 零电流标定采样点数 */
 #define APP_CAL_SAMPLES   128U
@@ -625,6 +625,12 @@ static void App_HandleKey(int ch)
                              + ((ch == ':') ? 0.05f : -0.05f));
         LOGD("[CMD] M%u tail kick cap -> %.2fA\r\n", (unsigned)(s_sel + 1U),
              (double)FOC_App_GetTailIqMax());
+    } else if (ch == '+' || ch == '-') {
+        /* 逼近段限流的误差门限(35° 时 30° 的滞后也能夹住, 见 2026-12-06j) */
+        FOC_App_SetApproachGuardDeg(FOC_App_GetApproachGuardDeg()
+                                    + ((ch == '+') ? 5.0f : -5.0f));
+        LOGD("[CMD] M%u appr guard -> %.0fdeg\r\n", (unsigned)(s_sel + 1U),
+             (double)FOC_App_GetApproachGuardDeg());
     } else if (ch >= '0' && ch <= '9') {
         /* 数字键 = 45°×n。
            ★★★ cal20 (2026-10-18) —— **一律走定时轨迹**。
@@ -1043,9 +1049,11 @@ static void App_PrintKeys(void)
     LOGD("[MAIN] Keys: v=verbose log(25ms)  w=VOFA wave on/off  A=PWM idle-off @target\r\n");
     LOGD("[MAIN] Keys: ]/ [ = torque band +/-0.1A   }/ { = speed band +/-20 deg/s\r\n");
     LOGD("[MAIN] Keys: >/< = approach damp x +/-0.25   ./ , = approach iq cap +/-0.05A   :/ ; = tail kick cap +/-0.05A\r\n");
-    LOGD("[MAIN] appr tunable: damp=%.2fx iq=%.2fA tail=%.2fA\r\n",
+    LOGD("[MAIN] Keys: +/- = approach guard deg +/-5\r\n");
+    LOGD("[MAIN] appr tunable: damp=%.2fx iq=%.2fA guard=%.0fdeg tail=%.2fA\r\n",
          (double)FOC_App_GetApproachDampMult(),
          (double)FOC_App_GetApproachIqMax(),
+         (double)FOC_App_GetApproachGuardDeg(),
          (double)FOC_App_GetTailIqMax());
     LOGD("[MAIN] Band now: torque=%.2fA (max %.2f) speed=%.0f deg/s\r\n",
          FOC_App_GetTorque(), (double)FOC_APP_TORQUE_MAX_A, FOC_App_GetSpeed());
