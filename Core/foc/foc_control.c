@@ -1736,20 +1736,27 @@ static void FOC_Priv_Reset(uint8_t mi)
  * ⚠ POS_TM_TAIL_BRAKE_A 必须**小于破静摩擦(1.15A)**: 这样它只能"把在动的
  *   转子刹住", 一旦停住就再也推不动 ⇒ 不会反方向又弹回去一个齿槽。
  * -------------------------------------------------------------------------- */
-#define POS_TM_TAIL_BRAKE_A        0.70f  /* 刹车电流的**基数**(A) */
-/* ★ 2026-12-06l: 刹车电流按速度加码 —— 0.70A 对慢行程够用, 对快行程刹不住。
-   实测(fw 2026-12-06k, 0->360, v_cruise=751deg/s):
-     t=39932 Pos=344.94 err=+15.06           ← 还差 15°, 速度 ~149deg/s
-     [TM] brake 700mA x 60ms: err=-10mdeg    ← 在越过目标那一刻准点刹了
-     t=40033 Pos=359.99 err=+0.01  Iqref=-0.70  ← 刹车在轨
-     t=40134 Pos=365.20 err=-5.20  Iqref=-0.70  ← 却还是滑了 5.2°
-   反推有效减速度只有 ~2100deg/s²(≈0.21A), 而 0.70A+滑动摩擦本该给 13000deg/s²。
-   0.70A 抵不过齿槽势能(=滚过齿峰后那一格的下坡)。⇒ 基础 0.70A + 0.004A/(deg/s)。
-   140deg/s ⇒ 1.26A, 375deg/s ⇒ 2.20A(封顶)。
-   ⚠ 封顶 2.20A < band 3.00A, 且刹车只在"已越过目标 + 还在往前冲 + |v|>门限"
-     时才生效 —— 一停住或一反向就立刻退出, 所以不存在"把转子反推回去"的风险。 */
-#define POS_TM_TAIL_BRAKE_K        0.0040f
-#define POS_TM_TAIL_BRAKE_MAX_A     2.20f
+#define POS_TM_TAIL_BRAKE_A        0.70f  /* 刹车电流(A) —— **必须保持固定, 不要按速度加码** */
+/* ★★★ 2026-12-06m 为什么刹车电流必须固定在 0.70A, 绝不能按速度放大 -------------
+ * 2026-12-06l 曾把它改成 `0.70 + 0.004A/(deg/s)`, 封顶 2.20A, 想解决"快行程刹不住"
+ * (实测 0->360 越过目标后仍滑 5.2°)。结果**引入正反馈失控**:
+ *   t=14564 Pos=344.74 err=+15.26 vob=+192  [TM] brake 1069mA err=-16mdeg
+ *   t=14665 Pos=310.73 err=+49.27 Iqref=-2.03 vsp=-569   ← 被推向反方向, 退回 34°
+ *   t=14813 Pos=389.21 err=-29.21 Iqref=-1.10 vsp=+97    ← 再冲过去 78°
+ *   [TM] done: max|tv|=81.1deg max|Iqref|=3.00A           ← 用户听到的"来回摆动"
+ * 链条: 越过后刹车把转子刹停 → 转子开始反向 → **|vobs| 变大而方向信息已丢失** ⇒
+ *   刹车电流被放大成 2.04A, 而刹车方向恒为 −sgn ⇒ 这 2.04A 变成**把转子往反方向
+ *   加速的驱动力** ⇒ 60ms 内冲到 −854deg/s ⇒ 冲出 34° ⇒ 再来一次。
+ * 也就是说 2.20A 破坏了本机制唯一的安全前提:
+ *   **刹车电流必须 < 破静摩擦(1.15A)**, 这样它只能"把在动的转子刹住",
+ *   停住之后就再也推不动 ⇒ **永远不可能反向驱动转子**。
+ * 所以:
+ *   · 电流固定 0.70A(< 1.15A), 不随速度/误差放大;
+ *   · 另外再加一道 `sgn*vobs > 0` 的守卫(见 FOC_PosTrajLaw ⑦): 一旦转子停下或
+ *     反向就立刻撤刹车 —— 双保险, 防止以后有人再调大这个值。
+ * 代价: 快行程(>700deg/s)越过目标后仍会多滑 3~5°, 那属于齿槽势能, 用"到位即静默
+ * 接受"处理, 不能用更大电流硬顶。
+ * -------------------------------------------------------------------------- */
 #define POS_TM_TAIL_BRAKE_TICKS    (60U * FOC_TICKS_PER_MS)
 /* ★★★ 2026-12-06k 刹车触发条件: "**越过目标**且仍在往前冲" ----------------------
  * 历史(为什么不是别的东西):
@@ -2323,15 +2330,14 @@ static float s_tail_iq_max    = POS_TM_TAIL_IQ_MAX_DEF_A;    /* 收尾踢驱动�
 #undef  POS_TM_ACC_MAX_DEG_S2
 #define POS_TM_ACC_MAX_DEG_S2   (s_accmax_deg_s2)
 
-/* 统一的"越过目标刹车"电流(A): 基础 0.70A + 按速度加码, 上限 2.20A / band。
-   轨迹律(定时运动)和普通律(CREEP / 直接换目标)共用同一条曲线 —— 见
-   POS_TM_TAIL_BRAKE_A 上面那段实测记录(0.70A 在快行程上刹不住)。 */
-static float FOC_OvershootBrakeA(float v_deg_s)
+/* 越过目标时的刹车电流(A)。**固定 0.70A, 不随速度放大** —— 必须 < 破静摩擦
+   (1.15A), 才能保证"只能刹停、不能反向驱动"。详见 POS_TM_TAIL_BRAKE_A 上面的
+   2026-12-06l 失控记录。轨迹律 ⑦ 和普通律 ⑦b 共用。 */
+static float FOC_OvershootBrakeA(void)
 {
-    float br = POS_TM_TAIL_BRAKE_A + POS_TM_TAIL_BRAKE_K * fabsf(v_deg_s);
+    float br = POS_TM_TAIL_BRAKE_A;
 
-    if (br > POS_TM_TAIL_BRAKE_MAX_A) { br = POS_TM_TAIL_BRAKE_MAX_A; }
-    if (br > s_iq_cap_a)              { br = s_iq_cap_a; }
+    if (br > s_iq_cap_a) { br = s_iq_cap_a; }
     return br;
 }
 
@@ -3103,8 +3109,12 @@ static void FOC_PosTrajLaw(FOC_Control_t *foc, float err, float pos_now_deg,
                             s_pos_tail_brake_end = foc->tick + POS_TM_TAIL_BRAKE_TICKS;
                         }
                         if (s_pos_tail_brake_end != 0U) {
-                            if (foc->tick < s_pos_tail_brake_end) {
-                                float br = FOC_OvershootBrakeA(s_tm_vobs);
+                            /* ⚠ 守卫: 只有"仍在前冲"(sgn·vobs > 0)才继续刹。
+                               一旦转子停下/反向, 立刻撤刹车 —— 否则刹车会变成
+                               反向驱动(2026-12-06l 就是这样失控的, 见上面注释)。 */
+                            if ((foc->tick < s_pos_tail_brake_end) &&
+                                (((float)s_tm_sgn * s_tm_vobs) > 0.0f)) {
+                                float br = FOC_OvershootBrakeA();
                                 s_tm_iq = -(float)s_tm_sgn * br;
                                 if ((s_pos_tail_log & 0x02U) == 0U) {
                                     s_pos_tail_log |= 0x02U;
@@ -3734,7 +3744,7 @@ static float FOC_PosForceLaw(FOC_Control_t *foc, float err, float v,
             s_pos_tail_brake_end = foc->tick + POS_TM_TAIL_BRAKE_TICKS;
         }
         if (foc->tick < s_pos_tail_brake_end) {
-            float br = FOC_OvershootBrakeA(v * 1.5f);   /* eRPM → 机械 deg/s */
+            float br = FOC_OvershootBrakeA();
 
             iq_target = (err > 0.0f) ? br : -br;
             if ((s_pos_tail_log & 0x04U) == 0U) {
