@@ -88,10 +88,8 @@ typedef struct {
     int32_t   pos_soft_sect0;
     float     pos_soft_start_deg;
     uint32_t  pos_soft_tick;
-    uint32_t  pos_tail_brake_end;   /* ★ 收尾踢之后的刹车脉冲截止 tick(0=无) */
-    uint32_t  pos_tail_edge;        /* ★ 收尾踢开始时的霍尔边沿 tick(0=当前没在踢) */
+    uint32_t  pos_tail_brake_end;   /* ★ 越过目标仍在往前冲时的刹车脉冲截止 tick(0=无) */
     uint8_t   pos_tail_log;         /* ★ 本次轨迹已打印过的诊断: bit0=逼近段限流 bit1=刹车 */
-    int8_t    pos_tail_verr_sign;   /* ★ 逼近段上一拍的 sign(verr), 0=还没建立 */
     float     pos_tgt_seen;
     float     pos_v_cmd;
     float     pos_v_sect;
@@ -209,9 +207,7 @@ static FOC_Priv_t s_priv[CFG_MOTOR_NUM];
 #define s_pos_soft_start_deg   (s_priv[mi].pos_soft_start_deg)
 #define s_pos_soft_tick        (s_priv[mi].pos_soft_tick)
 #define s_pos_tail_brake_end   (s_priv[mi].pos_tail_brake_end)
-#define s_pos_tail_edge        (s_priv[mi].pos_tail_edge)
 #define s_pos_tail_log         (s_priv[mi].pos_tail_log)
-#define s_pos_tail_verr_sign   (s_priv[mi].pos_tail_verr_sign)
 #define s_pos_tgt_seen         (s_priv[mi].pos_tgt_seen)
 #define s_pos_v_cmd            (s_priv[mi].pos_v_cmd)
 #define s_pos_v_sect           (s_priv[mi].pos_v_sect)
@@ -1742,27 +1738,23 @@ static void FOC_Priv_Reset(uint8_t mi)
  * -------------------------------------------------------------------------- */
 #define POS_TM_TAIL_BRAKE_A        0.70f
 #define POS_TM_TAIL_BRAKE_TICKS    (60U * FOC_TICKS_PER_MS)
-/* ★★★ 2026-12-06j(D) 刹车触发条件放宽: "verr 变号"也打刹车 ---------------------
- * 背景(fw 2026-12-06i, window 前那次 ->360°):
- *     t≈30270  tv=4.7                               ← 转子卡在齿里
- *     t=30368  Pos=343.33 err=+16.67 Iqref=1.30     ← 参考在爬行段继续往前跑,
- *              ff=0.91 tr=0.76 (=1.67A, 被 ⑥ 精确夹到 1.30A)  滞后累积到 16.67°
- *              [TM] done  idle-off @Pos=367413mdeg  ← 滑 24.08°(1.56 个齿), 过冲 7.41°
- * 对比 fw 2026-12-06h 同一现象(44.5->90): 滞后 16.67°, Iqref=**1.60A**,
- *   滑 23.95°, 过冲 7.28°。
- * ⇒ **把电流从 1.60A 压到 1.30A(-19%)对滑行距离毫无影响** ⇒ 这个失败模式不由
- *   电流幅值决定, ⑥ 在设计上治不了它:
- *   滞后 16.67° ≈ 1.08 个齿距, 转子已经越过下一个齿槽的**峰值(半个齿距 7.7°)**,
- *   齿槽势能自己在往前拽 ⇒ 一破黏必然滑过 ~1.5 个齿, 滑完停在**齿峰**上
- *   ⇒ 残差 ≈ 15.47×1.56 − 16.67 ≈ 7.4°。这是几何量, 不是力的问题。
- * 真正能治的是**在转子越过参考的那一刻补一脚刹车**: 越过 360° 时如果立刻
- * 反向给 0.70A×60ms, 冲量就停在 361~363°, 而不是靠齿峰兜住 367.4°。
- * 所以 ⑦ 的触发从"hw==2 之后的霍尔边沿"扩展成两条:
- *   ① 收尾踢踢出去之后出现新边沿(原逻辑, 见 POS_TM_TAIL_STALL_TICKS);
- *   ② **逼近段(t > ta+tc+td)里 verr 变号** = 转子越过参考(新增)。
- * ⚠ ② 必须带速度门限 POS_TM_TAIL_BRAKE_MIN_V: 否则近目标处 verr 在 ±0.2°
- *   之间抖动会每一拍都重打 60ms 刹车, 那 0.70A 就变成常态摩擦, 转子再也
- *   爬不动最后一格(和 POS_TM_TAIL_FF_DEG 注释里那次"6~8°该静默接受"同一个坑)。
+/* ★★★ 2026-12-06k 刹车触发条件: "**越过目标**且仍在往前冲" ----------------------
+ * 历史(为什么不是别的东西):
+ *   · 2026-12-06h: 只在"收尾踢踢出去后出现霍尔边沿"时刹车。实测 ->360 那次
+ *     滞后 16.67°、滑 24.08°(1.56 齿)、过冲 7.41°, 而电流从 1.60A 压到 1.30A
+ *     完全没改善 ⇒ **滑行距离不由电流幅值决定**(滞后 1.08 个齿时转子已越过
+ *     下一个齿槽的峰值, 齿槽势能自己在往前拽), 必须在越过目标那一刻刹车。
+ *   · 2026-12-06j: 改成"逼近段 verr 变号"就刹 —— **这是个 bug**:
+ *     verr = ref − pos 是相对**时间参考**的误差; 爬行段参考还没到目标时转子
+ *     追上参考就会让 verr 变号(这是正常跟踪)。结果在离目标还有 16° 的地方
+ *     倒着刹车, 实测 135->270 被刹到反向再一口气滑到 293.63(超 23.63°)。
+ *   · 2026-12-06k(现在): 用 **err = 目标 − 实际**(不是 verr), 无状态判据:
+ *       sgn·err < 0            ⇒ 已越过目标
+ *       sgn·vobs > MIN_V       ⇒ 还在沿驱动方向往前冲
+ *     两条同时成立就每 60ms 续一次刹车, 直到停下来; 停下后 vobs 掉下来自动
+ *     松手, 若齿槽把它拉回目标内(err 变正)也不会再刹。
+ * ⚠ 刹车幅值必须**小于破静摩擦(1.15A)**: 这样它只能把在动的转子刹住,
+ *   停住之后就再也推不动 ⇒ 不会反方向又弹回一个齿槽。
  * -------------------------------------------------------------------------- */
 #define POS_TM_TAIL_BRAKE_MIN_V    60.0f   /* 观测速度低于此值就不打刹车(°/s) */
 /* ★ 2026-12-06: 上一版曾试过 8.0 → 6.0(想修"卡在 6.74°"), 实测**不该降**:
@@ -3039,44 +3031,38 @@ static void FOC_PosTrajLaw(FOC_Control_t *foc, float err, float pos_now_deg,
                             if ((ts * s_tm_iq) > lim) {
                                 if ((s_pos_tail_log & 0x01U) == 0U) {
                                     s_pos_tail_log |= 0x01U;
-                                    LOGD("[TM] approach cap: dem=%.2fA -> %.2fA (verr=%.1fdeg)\r\n",
-                                         (double)(ts * s_tm_iq), (double)lim, (double)verr);
+                                    /* ⚠ 这里在**中断上下文**里, LOG_Printf 走的是
+                                       LogFmt 那个极简整数格式化器(见 bsp_stm32g4.c),
+                                       不支持 %f —— 写 %f 会打成 "?.2f" 并把后面的
+                                       变参全部错位。所以一律用 milli 单位的整数。 */
+                                    LOGD("[TM] approach cap: dem=%dmA -> %dmA (verr=%dmdeg)\r\n",
+                                         (int)(ts * s_tm_iq * 1000.0f),
+                                         (int)(lim * 1000.0f),
+                                         (int)(verr * 1000.0f));
                                 }
                                 s_tm_iq = ts * lim;
                             }
                         }
-                        /* ⑦ 反打刹车: 两个触发源(见 POS_TM_TAIL_BRAKE_MIN_V 上面的长注释)
-                           ① 收尾踢踢出去之后出现新的霍尔边沿(转子真的动了);
-                           ② **逼近段里 verr 变号** = 转子越过参考 —— 2026-12-06j(D) 新增,
-                              这一条才是治"滑过 1.5 个齿后停在齿峰上"的关键。 */
-                        if (hw == 2U) {
-                            s_pos_tail_edge = foc->hall.edge_tick;
-                        } else if (s_pos_tail_edge != 0U) {
-                            if (foc->hall.edge_tick != s_pos_tail_edge) {
-                                /* 踢出去之后转子动了 ⇒ 记下刹车脉冲的截止时刻 */
-                                s_pos_tail_brake_end = foc->tick
-                                                     + POS_TM_TAIL_BRAKE_TICKS;
-                            }
-                            s_pos_tail_edge = 0U;
-                        }
-                        if (t > (ta + tc + td)) {
-                            int8_t sgv = (verr >= 0.0f) ? (int8_t)1 : (int8_t)-1;
-
-                            /* 只认"**冲过去**"这一种变号: 变号后 verr 与运动方向反向
-                               (sgv == -s_tm_sgn), 且观测速度**仍在驱动方向**上
-                               (sgn·vobs > 门限) ⇒ 是带着惯性越过参考, 该刹。
-                               反过来的变号(被齿槽/trim 拉回来)一律不打刹车。 */
-                            if ((s_pos_tail_verr_sign != 0) &&
-                                (sgv != s_pos_tail_verr_sign) &&
-                                (sgv == (int8_t)(-s_tm_sgn)) &&
-                                (((float)s_tm_sgn * s_tm_vobs) > POS_TM_TAIL_BRAKE_MIN_V) &&
-                                (foc->tick >= s_pos_tail_brake_end)) {
-                                s_pos_tail_brake_end = foc->tick
-                                                     + POS_TM_TAIL_BRAKE_TICKS;
-                            }
-                            s_pos_tail_verr_sign = sgv;
-                        } else {
-                            s_pos_tail_verr_sign = 0;
+                        /* ⑦ 越过目标还在往前冲 ⇒ 反打一脚刹车 -----------------------
+                           判据(**无状态**, 不依赖任何 latch):
+                             · sgn·err < 0            : 转子已经越过**目标**(不是越过
+                                                        profile 参考 —— 这两者不一样!)
+                             · sgn·vobs > 60 deg/s    : 还在沿驱动方向往前冲
+                           两条同时成立就一直刹到"停下来"为止(每 60ms 续一次)。
+                           停下后 vobs 掉到 60 以下 ⇒ 自动松手; 若齿槽把它拉回来、
+                           err 变正 ⇒ 也不会再刹。
+                           ⚠ 为什么必须是 err 而不是 verr(2026-12-06j 的 bug):
+                             verr = ref − pos 是相对**时间参考**的误差, 爬行段
+                             参考还没走到目标时, 转子追上参考就会让 verr 变号
+                             (正常跟踪行为)。拿 verr 当"越过目标"用, 就会在
+                             离目标还有 16° 的地方倒着刹车 —— 实测 move 135->270
+                             被刹到反向, 然后一口气滑到 293.63(超 23.6°)。
+                           刹车幅值见 POS_TM_TAIL_BRAKE_A(0.70A < 破黏 1.15A,
+                           所以它只能把在动的转子刹住, 停住后推不动)。 */
+                        if (((float)s_tm_sgn * err < 0.0f) &&
+                            (((float)s_tm_sgn * s_tm_vobs) > POS_TM_TAIL_BRAKE_MIN_V) &&
+                            (foc->tick >= s_pos_tail_brake_end)) {
+                            s_pos_tail_brake_end = foc->tick + POS_TM_TAIL_BRAKE_TICKS;
                         }
                         if (s_pos_tail_brake_end != 0U) {
                             if (foc->tick < s_pos_tail_brake_end) {
@@ -3085,10 +3071,10 @@ static void FOC_PosTrajLaw(FOC_Control_t *foc, float err, float pos_now_deg,
                                 s_tm_iq = -(float)s_tm_sgn * br;
                                 if ((s_pos_tail_log & 0x02U) == 0U) {
                                     s_pos_tail_log |= 0x02U;
-                                    LOGD("[TM] brake %.2fA x %ums: verr=%.1fdeg vobs=%.0fdeg/s\r\n",
-                                         (double)br,
+                                    LOGD("[TM] brake %dmA x %ums: err=%dmdeg vobs=%ddeg/s\r\n",
+                                         (int)(br * 1000.0f),
                                          (unsigned)(POS_TM_TAIL_BRAKE_TICKS / FOC_TICKS_PER_MS),
-                                         (double)verr, (double)s_tm_vobs);
+                                         (int)(err * 1000.0f), (int)s_tm_vobs);
                                 }
                             } else {
                                 s_pos_tail_brake_end = 0U;
@@ -4641,10 +4627,8 @@ void FOC_Control_SetPosTarget(FOC_Control_t *foc, float target_deg)
     s_pos_iq_prev        = 0.0f;
     s_pos_esc_stalled    = 0U;
     s_pos_brake_end      = 0U;
-    s_pos_tail_edge      = 0U;     /* 收尾踢/刹车脉冲不许跨目标残留 */
     s_pos_tail_brake_end = 0U;
     s_pos_tail_log       = 0U;     /* 每次移动重新打一次"限流/刹车已触发" */
-    s_pos_tail_verr_sign = 0;
     s_pos_err_sign       = 0;
     s_pos_err_flip_tick  = 0U;
     s_pos_hold           = 0U;     /* 新目标 ⇒ 退出到位死区 */
