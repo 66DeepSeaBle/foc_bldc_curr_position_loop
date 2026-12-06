@@ -296,8 +296,11 @@ static const uint32_t OC_BLANK_TICKS = (100U * FOC_TICKS_PER_MS);   /* = 100ms *
  *      ⇒ 立刻重新使能(下一次 PWM_Output_Apply 自己会打开 CCER)。
  * 运行时开关: 大写 'A' 切换(FOC_Control_SetPwmIdleOff)。
  * ========================================================================== */
-#define PWM_IDLE_OFF_DEG        4.0f    /* 进入门限: 必须 > DONE_DEG —— 静止读数常停在 2~3° */
-#define PWM_IDLE_OFF_EXIT_DEG   6.0f    /* 退出门限(滞环): 漂出它才重新使能 */
+/* ⚠ 2026-12-06: 下面两个"按误差角"的进入/退出门限已废弃不再使用 ——
+   进入改为"位置律已判 arrived(即 |err| < arrive_tol) + 电流指令≈0",
+   退出用 PWM_HOLD_SILENT_DEG(15°)。保留数值只为读旧日志时对照。 */
+#define PWM_IDLE_OFF_DEG        4.0f    /* (已废弃) 旧的进入门限 */
+#define PWM_IDLE_OFF_EXIT_DEG   6.0f    /* (已废弃) 旧的退出门限 */
 #define PWM_IDLE_OFF_CUR_A      0.06f   /* |iq_ref| 超它就重新使能 */
 #define PWM_IDLE_OFF_ARM_TICKS  (100U * FOC_TICKS_PER_MS)   /* 零电流持续 100ms 才关断 */
 /* ★ 2026-12-06 加一条"轨迹已收工且误差很小"的快速静音通道 ---------------------
@@ -4028,15 +4031,20 @@ static uint8_t FOC_PwmIdleEval(FOC_Control_t *foc)
         }
     } else {
         /* ---- 未静音: 三条进入通道(都要 base_ok) ----
-           ① 老的 arrived 通道: arrived(6°/500ms) + |err| < 4°/6°
-           ② 快速通道: 轨迹收工 + |err| < 2°          (省掉 collected 500ms)
-           ③ 死区通道: 位置律已在到位死区里撤力 ⇒ 关桥臂无机械差别
-              (否则 6°~13° 夹缝里会无限期嗡嗡, 见 PWM_HOLD_SILENT_DEG) */
-        float elim = PWM_IDLE_OFF_DEG;   /* 未静音时的进入门限 */
+           ① arrived 通道: 位置律已判"到位"(|err| < arrive_tol, 连续 200ms) 且
+              **电流指令≈0**(base_ok 里已保证) ⇒ 律已经不出力了, 关桥臂在机械上
+              没有区别, 直接静音。
+              ⚠ 2026-12-06: 原来这里还多一个 `|err| < PWM_IDLE_OFF_DEG(4°)` 的
+              门, 而 arrive_tol 已经放宽到 8° ⇒ **4~8° 的残差既不静音也不出力**,
+              载波会无限期响下去(实测 t=25042 Pos=187.69 err=-7.69 arr=1 po=0
+              一直不关断)。语义上"律已经接受这个残差"就该静音, 所以去掉那个多余的
+              4° 门; `infl < 0.06A` 才是"真的不出力"的判据, 由 base_ok 保证。
+           ② 快速通道: 轨迹收工 + |err| < 2°(更严, 用于抢在 arrived 之前静音)
+           ③ 死区通道: 位置律已在到位死区里撤力 ⇒ 同上 */
         uint8_t ok = 0U;
 
         if (base_ok != 0U) {
-            if ((foc->position_loop.arrived != 0U) && (aerr < elim)) {
+            if (foc->position_loop.arrived != 0U) {
                 ok = 1U;                                        /* ① */
             } else if (aerr < PWM_IDLE_OFF_QUIET_DEG) {
                 ok = 1U;                                        /* ② */
