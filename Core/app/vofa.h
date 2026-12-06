@@ -27,7 +27,9 @@ extern "C" {
 #endif
 
 /* Includes ------------------------------------------------------------------*/
-#include "main.h"
+/* ★ 2026-12-06 (P3): 只需要 <stdint.h>。原来 include "main.h" 会把整个
+   stm32g4xx_hal.h 拖进每一个用到 VOFA 的文件, 破坏"应用层不认识 HAL"的约定。 */
+#include <stdint.h>
 
 /* USER CODE BEGIN Includes */
 

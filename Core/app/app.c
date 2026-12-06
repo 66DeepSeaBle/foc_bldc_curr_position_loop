@@ -23,9 +23,7 @@
 #include "app.h"
 #include "board_config.h"
 #include "bsp.h"
-#include "sensor.h"
-#include "foc_control.h"
-#include "foc_app.h"
+#include "foc_app.h"     /* ★ P3: 应用层只认识门面 —— 不再 include foc_control.h/sensor.h */
 #include "vofa.h"
 #include "log.h"
 #include "SEGGER_RTT.h"
@@ -43,18 +41,23 @@
 /* ==========================================================================
  * 应用状态
  * ========================================================================== */
-/* 两台电机的完整控制上下文(电机 A = 0 / 电机 B = 1) */
-static FOC_Control_t g_foc_inst[CFG_MOTOR_NUM];
+/* ★ P3: 电机实例**不再由 app 持有** —— FOC_Control_t 数组已经搬进 foc 层
+   (foc_control.c 的 s_inst[]), 应用层只能按电机索引调用 FOC_App_xxx +
+   FOC_App_GetSnap()。这样控制层的内部结构改动不会连锁改这里的日志。 */
 
 /* s_sel = 键盘/命令目标电机(用户用 'x' 切换);
    s_cur = 当前正在处理上下文的电机(日志刷新时逐台切)。
-   主循环里凡是写 g_foc.xxx 的地方都作用于 s_cur; 中断里一律用显式指针,
-   不碰这两个变量。 */
+   中断里一律用显式 mot 参数, 不碰这两个变量。 */
 static uint8_t s_sel = 0U;
 static uint8_t s_cur = 0U;
 
-/* 兼容单电机时代的写法: 未加索引的 g_foc 一律指"当前上下文电机" */
-#define g_foc (g_foc_inst[s_cur])
+/* 采样链路常数(初始化时从 FOC_App_GetConfig 取一次, ISR 里不再查表):
+   k = current_sign * vref / ((res-1) * shunt*gain)  ⇒ 每 ADC 码多少安培 */
+typedef struct {
+    float k_amp_per_lsb;
+    float pwm_freq;
+} AppSampleCal_t;
+static AppSampleCal_t s_scal[CFG_MOTOR_NUM];
 
 /* 相电流零点(ADC 码)与"标定完成"标志 —— 每台电机一套 */
 static uint16_t s_off_u[CFG_MOTOR_NUM], s_off_v[CFG_MOTOR_NUM], s_off_w[CFG_MOTOR_NUM];
@@ -146,12 +149,15 @@ static void App_ConfigDefaults(uint8_t mot, FOC_Config_t *config)
 /* 开机关键标定值打印: 一眼确认烧的是哪一版、哪个分压比/极对数 */
 static void App_PrintCalib(void)
 {
+    const FOC_Config_t *c = FOC_App_GetConfig(s_cur);
+
+    if (c == 0) { return; }
     LOGD("[FW] M%u vbus_div=%.1f vref=%.2f shunt=%.4fOhm gain=%.1f pp=%d dir_rev=%d align=%.1fA startup=%.1fA\r\n",
          (unsigned)(s_cur + 1U),
-         g_foc.config.vbus_divider, g_foc.config.vref, g_foc.config.shunt_r,
-         g_foc.config.op_gain, (int)g_foc.config.pole_pairs,
-         (int)g_foc.config.hall_dir_rev,
-         g_foc.config.align_current, g_foc.config.startup_current);
+         c->vbus_divider, c->vref, c->shunt_r,
+         c->op_gain, (int)c->pole_pairs,
+         (int)c->hall_dir_rev,
+         c->align_current, c->startup_current);
 }
 
 /* ==========================================================================
@@ -198,14 +204,11 @@ static void App_CalibrateOffsets(uint8_t mot)
  * ========================================================================== */
 static void AutoStartIfIdle(void)
 {
-    if (g_foc.state == FOC_STATE_IDLE || g_foc.state == FOC_STATE_FAULT) {
-        g_foc.flags.fault   = 0U;
-        g_foc.fault_code    = 0U;
-        g_foc.flags.enabled = 1U;
-        g_foc.align_tick    = 0U;      /* 让 DoAlign 重新计时 */
-        g_foc.startup_tick  = 0U;
-        /* 注意: 不能清 pos_target_user_set —— 用户刚设的目标要保留 */
-        FOC_Control_SetState(&g_foc, FOC_STATE_ALIGN);
+    FOC_State_t st = FOC_App_GetState(s_cur);
+
+    if (st == FOC_STATE_IDLE || st == FOC_STATE_FAULT) {
+        /* reset_target=0: 用户刚设的目标要保留 */
+        FOC_App_ClearFaultAndAlign(s_cur, 0U);
         LOGD("[CMD] auto-start -> ALIGN (or press 'r')\n");
     }
 }
@@ -219,11 +222,8 @@ static void AutoStartIfIdle(void)
  * ========================================================================== */
 static void HallVerify_Enter(void)
 {
-    g_foc.flags.fault   = 0U;
-    g_foc.flags.enabled = 0U;
-    g_foc.fault_code    = 0U;
-    g_foc.state         = FOC_STATE_IDLE;
-    PWM_Output_Disable(s_sel);             /* 关断该电机驱动, 确保盘轴时不通电 */
+    /* 必须"清故障 + enabled=0 + 进 IDLE(关三相)" —— 盘轴时绝不能带电 */
+    FOC_App_ForceIdle(s_cur);
     s_hall_verify       = 1U;
 
     g_hv.prev_st   = BSP_Hall_ReadSector(s_sel, 0, 0, 0);
@@ -248,22 +248,22 @@ static void HallVerify_Enter(void)
 static void HallVerify_Exit(void)
 {
     s_hall_verify       = 0U;
-    g_foc.flags.fault   = 0U;
-    g_foc.flags.enabled = 1U;
-    FOC_Control_SetState(&g_foc, FOC_STATE_ALIGN);
+    FOC_App_ClearFault(s_cur, 1U);            /* 清故障 + enabled=1 */
+    FOC_App_SetState(s_cur, FOC_STATE_ALIGN);
     LOGD("[HALL] Verify exit -> ALIGN again.\r\n");
 }
 
 static void HallVerify_Poll(uint32_t now)
 {
-    const float R2D = 57.29577951f;
     uint8_t ru = 0U, rv = 0U, rw = 0U, st, p;
     float elec, rev;
+    FOC_AppSnap_t s;
 
+    FOC_App_GetSnap(s_cur, &s);
     st = BSP_Hall_ReadSector(s_sel, &ru, &rv, &rw);
 
     /* 观测电角度: 与正式运行共用同一套观测器(蠕动已抑制) */
-    elec = g_sensor.GetElecThetaRad(&g_foc) * R2D;
+    elec = s.elec_theta_deg;
     rev  = 360.0f - elec;
     if (rev >= 360.0f) rev -= 360.0f;
     if (rev < 0.0f)    rev += 360.0f;
@@ -296,7 +296,7 @@ static void HallVerify_Poll(uint32_t now)
     if ((now - g_hv.last_live) >= 250U) {
         g_hv.last_live = now;
         LOGD("[HALL] U%uV%uW%u st=%u syn=%d elec=%.1f rev=%.1f fwd=%u bwd=%u bad=%u total=%.0fdeg\r\n",
-             ru, rv, rw, st, (int)g_foc.angle.synced, elec, rev,
+             ru, rv, rw, st, (int)s.synced, elec, rev,
              (unsigned)g_hv.fwd_cnt, (unsigned)g_hv.bwd_cnt,
              (unsigned)g_hv.bad_cnt, g_hv.total_deg);
     }
@@ -387,14 +387,14 @@ static uint32_t s_cmd_last_ms = 0U;
      给的 d 不可用(没给 / 超范围) ⇒ 用当前「速度档」自动算时长, 目标照样执行。 */
 static void App_ExecTimed(float tgt, uint8_t has_d, float dur)
 {
-    float now_deg = g_sensor.GetMechDeg(&g_foc);
+    float now_deg = FOC_App_GetPos(s_cur);
     float de      = tgt - now_deg;
     float T;
 
     if (has_d && (dur > 0.0f) && (dur <= 60.0f)) {
         LOGD("[CMD] timed: t%.1f d%.2f (now=%.1f dist=%.1f)\r\n",
              tgt, dur, now_deg, de);
-        FOC_Control_SetTimedTarget(&g_foc, tgt, dur);
+        FOC_App_SetTimedTarget(s_cur, tgt, dur);
         AutoStartIfIdle();
         return;
     }
@@ -406,13 +406,13 @@ static void App_ExecTimed(float tgt, uint8_t has_d, float dur)
     T = FOC_App_EstimateTime(de, 0.0f);
     if (T <= 0.0f) {
         LOGD("[CMD] already at %.1fdeg (dist=%.2f) -> hold\r\n", tgt, de);
-        FOC_Control_SetPosTarget(&g_foc, tgt);
+        FOC_App_SetPosTarget(s_cur, tgt);
         AutoStartIfIdle();
         return;
     }
     LOGD("[CMD] t%.1f -> dist=%.1f | speed %.0f deg/s -> T=%.2fs\r\n",
          tgt, de, FOC_App_GetSpeed(), T);
-    FOC_Control_SetTimedTarget(&g_foc, tgt, T);
+    FOC_App_SetTimedTarget(s_cur, tgt, T);
     AutoStartIfIdle();
 }
 
@@ -457,8 +457,8 @@ static uint8_t App_FeedCommand(char ch)
             LOGD("[CMD] only d%.2f given, missing t<deg> -> ignored\r\n", dur);
         } else if ((was_len == 1U) && ((was_0 == 't') || (was_0 == 'T'))) {
             /* 只按 't' + 回车 = 原来的"停止开环测试"语义 */
-            if (g_foc.ol_active) {
-                FOC_Control_StopOpenLoopTest(&g_foc, "key T");
+            if (FOC_App_IsOpenLoopActive(s_cur)) {
+                FOC_App_StopOpenLoopTest(s_cur, "key T");
             } else {
                 LOGD("[CMD] no open-loop test running\n");
             }
@@ -494,14 +494,16 @@ static void App_HandleKey(int ch)
         HallVerify_Enter();
     } else if (ch == 'x' || ch == 'X') {
         /* ★ 双电机: 切换键盘命令/日志/VOFA 波形的目标电机 */
+        FOC_AppSnap_t s;
+
         if (s_hall_verify) {
             HallVerify_Exit();
         }
         s_sel = (uint8_t)((s_sel + 1U) % CFG_MOTOR_NUM);
         s_cur = s_sel;
+        FOC_App_GetSnap(s_cur, &s);
         LOGD("[CMD] selected M%u (st=%d flt=%d Pos=%.2f)\r\n",
-             (unsigned)(s_sel + 1U), (int)g_foc.state, (int)g_foc.flags.fault,
-             g_sensor.GetMechDeg(&g_foc));
+             (unsigned)(s_sel + 1U), (int)s.state, (int)s.fault, s.mech_deg);
     } else if (ch == 'v' || ch == 'V') {
         /* 详细日志开关: 默认 500ms/条(不动) / 100ms/条(在动), v 切 25ms/条 */
         s_log_verbose = s_log_verbose ? 0U : 1U;
@@ -518,67 +520,66 @@ static void App_HandleKey(int ch)
     } else if (ch == 'D') {
         /* 只认大写 'D': 小写 d 与命令 `t180 d2` 里的 d 同字, 误触发会把整个
            方向翻反(实测 ALIGN 偏移从 156.1° 变 203.9°, 之后全部失控)。 */
-        g_foc.angle.hall_dir_rev  = g_foc.angle.hall_dir_rev ? 0U : 1U;
-        g_foc.config.hall_dir_rev = g_foc.angle.hall_dir_rev;
+        FOC_AppSnap_t s;
+
+        FOC_App_FlipHallDir(s_cur);
+        FOC_App_GetSnap(s_cur, &s);
         LOGD("[CMD] dir_rev -> %d (torque=%d)\n",
-             (int)g_foc.angle.hall_dir_rev, (int)g_foc.torque_dir);
+             (int)s.hall_dir_rev, (int)s.torque_dir);
     } else if (ch == 's' || ch == 'S') {
-        FOC_Control_StartOpenLoopTest(&g_foc, CFG_OL_TEST_HZ, CFG_OL_TEST_AMP_A,
-                                      CFG_OL_TEST_MS);
+        FOC_App_StartOpenLoopTest(s_cur, CFG_OL_TEST_HZ, CFG_OL_TEST_AMP_A,
+                                  CFG_OL_TEST_MS);
     } else if (ch == 't' || ch == 'T') {
-        if (g_foc.ol_active) {
-            FOC_Control_StopOpenLoopTest(&g_foc, "key T");
+        if (FOC_App_IsOpenLoopActive(s_cur)) {
+            FOC_App_StopOpenLoopTest(s_cur, "key T");
         } else {
             LOGD("[CMD] no open-loop test running\n");
         }
     } else if (ch == 'y' || ch == 'Y') {
-        g_foc.torque_dir = (int8_t)-g_foc.torque_dir;
+        FOC_AppSnap_t s;
+
+        FOC_App_FlipTorqueDir(s_cur);
+        FOC_App_GetSnap(s_cur, &s);
         LOGD("[CMD] torque_dir -> %d (dir=%d)\n",
-             (int)g_foc.torque_dir, (int)g_foc.angle.hall_dir_rev);
+             (int)s.torque_dir, (int)s.hall_dir_rev);
     } else if (ch == 'o' || ch == 'O') {
-        FOC_Control_StartManualTest(&g_foc);
+        FOC_App_StartManualTest(s_cur);
     } else if (ch == 'u' || ch == 'U') {
-        FOC_Control_ManualAdjust(&g_foc, +0.01f, 0.0f);
+        FOC_App_ManualAdjust(s_cur, +0.01f, 0.0f);
     } else if (ch == 'i' || ch == 'I') {
-        FOC_Control_ManualAdjust(&g_foc, -0.01f, 0.0f);
+        FOC_App_ManualAdjust(s_cur, -0.01f, 0.0f);
     } else if (ch == 'n' || ch == 'N') {
-        FOC_Control_ManualAdjust(&g_foc, +0.05f, 0.0f);
+        FOC_App_ManualAdjust(s_cur, +0.05f, 0.0f);
     } else if (ch == 'm' || ch == 'M') {
-        FOC_Control_ManualAdjust(&g_foc, -0.05f, 0.0f);
+        FOC_App_ManualAdjust(s_cur, -0.05f, 0.0f);
     } else if (ch == 'h' || ch == 'H') {
-        FOC_Control_ManualAdjust(&g_foc, 0.0f, +1.0f);
+        FOC_App_ManualAdjust(s_cur, 0.0f, +1.0f);
     } else if (ch == 'l' || ch == 'L') {
-        FOC_Control_ManualAdjust(&g_foc, 0.0f, -1.0f);
+        FOC_App_ManualAdjust(s_cur, 0.0f, -1.0f);
     } else if (ch == 'p' || ch == 'P') {
-        FOC_Control_StartPwmSmokeTest(&g_foc);      /* 三相 50%, 不转, 按 t 停 */
+        FOC_App_StartPwmSmokeTest(s_cur);    /* 三相 50%, 不转, 按 t 停 */
     } else if (ch == 'f' || ch == 'F') {
-        FOC_Control_FlipOpenLoopDir(&g_foc);
+        FOC_App_FlipOpenLoopDir(s_cur);
     } else if (ch == 'r' || ch == 'R') {
         /* 清故障 + 重新 ALIGN。单独按 'r' = "原地重新对齐并保持"(目标清零) */
-        g_foc.flags.fault   = 0U;
-        g_foc.fault_code    = 0U;
-        g_foc.flags.enabled = 1U;
-        g_foc.align_tick    = 0U;
-        g_foc.startup_tick  = 0U;
-        g_foc.pos_target_user_set = 0U;
-        FOC_Control_SetState(&g_foc, FOC_STATE_ALIGN);
+        FOC_App_ClearFaultAndAlign(s_cur, 1U);
         LOGD("[CMD] fault cleared -> ALIGN (target reset to hold)\n");
     } else if (ch == 'z' || ch == 'Z') {
-        FOC_Control_SetTimedTarget(&g_foc, 0.0f, FOC_POS_DEFAULT_TM_S);
+        FOC_App_SetTimedTarget(s_cur, 0.0f, FOC_POS_DEFAULT_TM_S);
         LOGD("[CMD] Zero position\n");
         AutoStartIfIdle();
     } else if (ch == 'A') {
         /* ★ 2026-10-24 到位静音(PWM 关断)开关 —— 用来判定静止啸叫是不是
            PWM 载波引起的。只认大写 'A', 避免 RTT 乱码里的小写 a 误触发
            (与 'D' 的教训一致)。 */
-        FOC_Control_SetPwmIdleOff(s_sel, FOC_Control_GetPwmIdleOff(s_sel) ? 0U : 1U);
+        FOC_App_SetPwmIdleOff(s_sel, FOC_App_GetPwmIdleOff(s_sel) ? 0U : 1U);
         LOGD("[CMD] M%u PWM idle-off %s (silent hold at target)\r\n",
              (unsigned)(s_sel + 1U),
-             FOC_Control_GetPwmIdleOff(s_sel) ? "ON" : "OFF");
+             FOC_App_GetPwmIdleOff(s_sel) ? "ON" : "OFF");
     } else if (ch == 'j' || ch == 'J') {
-        FOC_Control_SetTorqueProbe(&g_foc, +2.5f, 600);   /* +Iq 探针 */
+        FOC_App_SetTorqueProbe(s_cur, +2.5f, 600);   /* +Iq 探针 */
     } else if (ch == 'k' || ch == 'K') {
-        FOC_Control_SetTorqueProbe(&g_foc, -2.5f, 600);   /* -Iq 探针 */
+        FOC_App_SetTorqueProbe(s_cur, -2.5f, 600);   /* -Iq 探针 */
     } else if (ch == ']') {
         FOC_App_SetTorque(FOC_App_GetTorque() + 0.1f);
         LOGD("[CMD] torque band -> %.2fA (%.2f~%.2f) | drive=%.2f trim=%.2f damp=%.2f kick=%.2f\r\n",
@@ -623,7 +624,7 @@ static void App_HandleKey(int ch)
            SetTimedTarget 自己会处理 D<1°(already at target) 与 T 太短的情况,
            所以不需要这个门。 */
         float target = (float)(ch - '0') * 45.0f;
-        float now_deg = g_sensor.GetMechDeg(&g_foc);
+        float now_deg = FOC_App_GetPos(s_cur);
         float de = target - now_deg;
         /* ★ cal20: 时间按行程比例给, 让"巡航速度"大致恒定, 而不是固定 1.5s
            (固定 1.5s 时 360° 只有 416°/s、45° 只有 38°/s, 都在齿槽"一顿一顿"
@@ -637,14 +638,18 @@ static void App_HandleKey(int ch)
             float dur = fabsf(de) / 360.0f;
             if (dur < 0.35f) dur = 0.35f;
             if (dur > FOC_POS_DEFAULT_TM_S) dur = FOC_POS_DEFAULT_TM_S;
-            FOC_Control_SetTimedTarget(&g_foc, target, dur);
+            FOC_App_SetTimedTarget(s_cur, target, dur);
         }
         /* 把按键那一瞬的位置/误差一起打出来: 反复出现的"按了没动"多数是
            "本来就在容差内"(位置环在 |err|<容差 时故意撤力矩)。 */
-        LOGD("[CMD] Set target %.1fdeg | now=%.2f err=%.2f -> %s\r\n",
-             target, now_deg, de,
-             (fabsf(de) < g_foc.position_loop.arrive_tol_deg)
-                 ? "ALREADY at target (no motion)" : "moving");
+        {
+            FOC_AppSnap_t s;
+            FOC_App_GetSnap(s_cur, &s);
+            LOGD("[CMD] Set target %.1fdeg | now=%.2f err=%.2f -> %s\r\n",
+                 target, now_deg, de,
+                 (fabsf(de) < s.arrive_tol_deg)
+                     ? "ALREADY at target (no motion)" : "moving");
+        }
         AutoStartIfIdle();
     }
 }
@@ -657,11 +662,13 @@ static void App_PollKeys(void)
     int ch;
 
     while ((ch = SEGGER_RTT_GetKey()) >= 0) {
+        FOC_AppSnap_t s;
+
         /* 每个收到的字符都回显: 一眼分清"主机没把键送进来"和"收到但控制没动" */
+        FOC_App_GetSnap(s_cur, &s);
         LOGD("[KEY] '%c' (0x%02X) M%u st=%d flt=%d\r\n",
              (ch >= 32 && ch < 127) ? ch : '.', (unsigned)ch,
-             (unsigned)(s_sel + 1U),
-             (int)g_foc.state, (int)g_foc.flags.fault);
+             (unsigned)(s_sel + 1U), (int)s.state, (int)s.fault);
 
         if (App_FeedCommand((char)ch)) {
             continue;
@@ -677,9 +684,12 @@ static void App_ReportSlow(uint32_t now)
 {
     uint16_t ru = 0U, rv = 0U, rw = 0U;
     const uint8_t mot = s_cur;
+    const FOC_Config_t *cfg = FOC_App_GetConfig(mot);
+    FOC_AppSnap_t s;
 
     /* ⚠ 必须每次进来都取一次最新原始码: [MAN]/[OL] 两条日志也要用它。 */
     BSP_ADC_GetCurrentRaw(mot, &ru, &rv, &rw);
+    FOC_App_GetSnap(mot, &s);
 
     /* ---- ADC 原始值诊断 ---- */
     if ((now - s_last_adcr_ms[mot]) >= (s_log_verbose ? 1000U : CFG_LOG_ADC_MS)) {
@@ -687,10 +697,10 @@ static void App_ReportSlow(uint32_t now)
         s_last_adcr_ms[mot] = now;
 
         if (vbus_v >= 0.0f) {
-            g_foc.current.vbus = vbus_v;
+            FOC_App_SetBusVolts(mot, vbus_v);
         }
         {
-            uint8_t  po_now = FOC_Control_GetPwmIdleOffActive(mot);
+            uint8_t  po_now = s.pwm_idle_off;
             uint16_t eo_u = (po_now != 0U) ? s_offo_u[mot] : s_off_u[mot];
             uint16_t eo_v = (po_now != 0U) ? s_offo_v[mot] : s_off_v[mot];
             uint16_t eo_w = (po_now != 0U) ? s_offo_w[mot] : s_off_w[mot];
@@ -700,49 +710,46 @@ static void App_ReportSlow(uint32_t now)
                  (unsigned)BSP_ADC_GetVbusRaw(), vbus_v,
                  (unsigned)ru, (unsigned)rv, (unsigned)rw,
                  (unsigned)eo_u, (unsigned)eo_v, (unsigned)eo_w, (unsigned)po_now,
-                 g_foc.current.u, g_foc.current.v, g_foc.current.w,
-                 g_foc.config.shunt_r, g_foc.config.op_gain);
+                 s.iu, s.iv, s.iw,
+                 (cfg != 0) ? cfg->shunt_r : 0.0f,
+                 (cfg != 0) ? cfg->op_gain : 0.0f);
         }
 
         /* 负载下母线塌陷是"电流环顶到限幅也拉不到目标"的头号嫌疑 */
-        if (vbus_v >= 0.0f && vbus_v < 8.0f && g_foc.state != FOC_STATE_IDLE) {
+        if (vbus_v >= 0.0f && vbus_v < 8.0f && s.state != FOC_STATE_IDLE) {
             LOGW("[VBUS] M%u LOW %.1fV while driving (raw=%u) - supply current-limit / sag?!\r\n",
                  (unsigned)(mot + 1U), vbus_v, (unsigned)BSP_ADC_GetVbusRaw());
         }
     }
 
     /* ---- 手动开环日志(200ms) ---- */
-    if (g_foc.ol_active && g_foc.ol_manual && (now - s_last_ol_ms[mot]) >= 200U) {
+    if (s.ol_active && s.ol_manual && (now - s_last_ol_ms[mot]) >= 200U) {
         s_last_ol_ms[mot] = now;
         LOGD("[MAN] M%u st=%d v=%.4f Vll=%.2fV f=%.1fHz dir=%+d th=%6.1f | |I|=%.2f (Iu=%+.2f Iv=%+.2f Iw=%+.2f) raw=%u/%u/%u | du=%.3f dv=%.3f dw=%.3f | vb=%.1fV\r\n",
-             (unsigned)(mot + 1U), (int)g_foc.state, g_foc.ol_man_v,
-             1.7320508f * g_foc.ol_man_v * g_foc.current.vbus,
-             g_foc.ol_man_hz, (int)g_foc.ol_dir,
-             g_foc.ol_theta * 57.29577951f, g_foc.ol_i_meas,
-             g_foc.current.u, g_foc.current.v, g_foc.current.w,
+             (unsigned)(mot + 1U), (int)s.state, s.ol_man_v,
+             1.7320508f * s.ol_man_v * s.vbus,
+             s.ol_man_hz, (int)s.ol_dir,
+             s.ol_theta_deg, s.ol_i_meas,
+             s.iu, s.iv, s.iw,
              (unsigned)ru, (unsigned)rv, (unsigned)rw,
-             PWM_Output_GetDu(&g_foc.pwm),
-             PWM_Output_GetDv(&g_foc.pwm),
-             PWM_Output_GetDw(&g_foc.pwm),
-             g_foc.current.vbus);
+             s.du, s.dv, s.dw,
+             s.vbus);
     }
 
     /* ---- 自动开环测试日志(200ms) ---- */
-    if (g_foc.ol_active && !g_foc.ol_manual && (now - s_last_ol_ms[mot]) >= 200U) {
+    if (s.ol_active && !s.ol_manual && (now - s_last_ol_ms[mot]) >= 200U) {
         s_last_ol_ms[mot] = now;
         LOGD("[OL] M%u t=%.2fs ph=%d dir=%+d th=%6.1f v=%.4f Vll=%.2fV | |I|=%.2f (Iu=%+.2f Iv=%+.2f Iw=%+.2f) raw=%u/%u/%u | du=%.3f dv=%.3f dw=%.3f | vb=%.1fV\r\n",
              (unsigned)(mot + 1U),
-             (float)g_foc.ol_tick / g_foc.config.pwm_freq,
-             (int)g_foc.ol_phase, (int)g_foc.ol_dir,
-             g_foc.ol_theta * 57.29577951f, g_foc.ol_v_amp,
-             1.7320508f * g_foc.ol_v_amp * g_foc.current.vbus,
-             g_foc.ol_i_meas,
-             g_foc.current.u, g_foc.current.v, g_foc.current.w,
+             (cfg != 0) ? ((float)s.ol_tick / cfg->pwm_freq) : 0.0f,
+             (int)s.ol_phase, (int)s.ol_dir,
+             s.ol_theta_deg, s.ol_v_amp,
+             1.7320508f * s.ol_v_amp * s.vbus,
+             s.ol_i_meas,
+             s.iu, s.iv, s.iw,
              (unsigned)ru, (unsigned)rv, (unsigned)rw,
-             PWM_Output_GetDu(&g_foc.pwm),
-             PWM_Output_GetDv(&g_foc.pwm),
-             PWM_Output_GetDw(&g_foc.pwm),
-             g_foc.current.vbus);
+             s.du, s.dv, s.dw,
+             s.vbus);
     }
 }
 
@@ -753,12 +760,19 @@ static void App_ReportMain(uint32_t now)
 {
     uint32_t print_ms;
     const uint8_t mot = s_cur;
-    float    mech = g_sensor.GetMechDeg(&g_foc);
-    uint8_t  hh   = g_sensor.GetSector(&g_foc);
-    float    tgt  = g_foc.pos_target_deg_cmd;
-    uint8_t  moving = (fabsf(mech - s_last_mech[mot]) > 0.02f) ||
-                      (hh != s_last_hall[mot]) ||
-                      (fabsf(tgt - s_last_tgt[mot]) > 0.001f);
+    FOC_AppSnap_t s;
+    float    mech;
+    uint8_t  hh;
+    float    tgt;
+    uint8_t  moving;
+
+    FOC_App_GetSnap(mot, &s);
+    mech = s.mech_deg;
+    hh   = s.sector;
+    tgt  = s.target_deg;
+    moving = (fabsf(mech - s_last_mech[mot]) > 0.02f) ||
+             (hh != s_last_hall[mot]) ||
+             (fabsf(tgt - s_last_tgt[mot]) > 0.001f);
 
     /* 按"内容有没有变"定节拍: 变了 100ms, 完全不动 500ms, 详细模式 25ms。
        原来"err 超差就 25ms 一条"会在堵转时每秒 40 条把 RTT 上行缓冲打满,
@@ -770,62 +784,61 @@ static void App_ReportMain(uint32_t now)
     s_last_tgt[mot]  = tgt;
 
     if ((now - s_last_main_ms[mot]) >= print_ms) {
-        float td_verr, td_ff, td_trim, td_vobs;
+        const FOC_Config_t *cfg = FOC_App_GetConfig(mot);
 
         s_last_main_ms[mot] = now;
-        FOC_Control_GetTrajDiag(mot, &td_verr, &td_ff, &td_trim, &td_vobs);
         LOGD("[MAIN] M%u t=%lums st=%d flt=%d fc=0x%04X h=%d arr=%d Pos=%.2f Tgt=%.2f err=%.2f th=%.1f Id=%.2f Iq=%.2f Iqref=%.2f vd=%.3f vq=%.3f du=%.3f spd=%.0f fb=%.0f Ipos=%.2f vsp=%.0f | ob=%.0f vp=%.0f adv=%.2f dte=%.0f | mv=%d jp=%u vs=%.0f | hl=%d gv=%d bh=%d cr=%u tm=%u sl=%u | tv=%.1f ff=%.2f tr=%.2f vob=%.0f po=%d\r\n",
              (unsigned)(mot + 1U), (unsigned long)now,
-             g_foc.state, g_foc.flags.fault, (unsigned)g_foc.fault_code,
-             (int)g_foc.hall.state,
-             (int)g_foc.position_loop.arrived,
-             mech, tgt, g_foc.position_loop.pos_err_deg,
-             g_foc.angle.theta * 57.29577951f,   /* 电流矢量用的电角度 */
-             g_foc.current_loop.id,
-             g_foc.current_loop.iq,
-             g_foc.current_loop.iq_ref * (float)g_foc.torque_dir,  /* 实际施加值 */
-             g_foc.current_loop.vd,
-             g_foc.current_loop.vq,
-             PWM_Output_GetDu(&g_foc.pwm),
-             g_foc.speed_loop.ref_erpm,
-             g_foc.speed_loop.erpm_now,
-             FOC_Control_GetPosIntegA(mot),
-             FOC_Control_GetPosErpm(mot),
-             g_sensor.GetErpm(&g_foc),
-             FOC_Control_GetVelPosErpm(mot),
-             g_foc.angle.adv * 57.29577951f,
-             (float)(g_foc.tick - g_foc.hall.edge_tick) /
-                 (g_foc.config.pwm_freq / 1000.0f),
-             (int)FOC_Control_GetPosMove(mot),
-             (unsigned)FOC_Control_GetPosJumpCnt(mot),
-             FOC_Control_GetVelWinErpm(mot),
-             (int)FOC_Control_GetPosHoldFlag(mot),
-             (int)FOC_Control_GetPosGiveFlag(mot),
-             (int)FOC_Control_GetPosBlockFlag(mot),
-             (unsigned)FOC_Control_GetPosHopCnt(mot),
-             (unsigned)FOC_Control_GetTimedPhase(mot),
-             (unsigned)FOC_Control_GetPosSettleFlag(mot),
-             td_verr, td_ff, td_trim, td_vobs,
-             (int)FOC_Control_GetPwmIdleOffActive(mot));
+             s.state, s.fault, (unsigned)s.fault_code,
+             (int)s.hall_state,
+             (int)s.arrived,
+             mech, tgt, s.pos_err_deg,
+             s.elec_theta_deg,          /* 电流矢量用的电角度 */
+             s.id,
+             s.iq,
+             s.iq_ref_applied,          /* 实际施加值(已乘 torque_dir) */
+             s.vd,
+             s.vq,
+             s.du,
+             s.spd_ref_erpm,
+             s.spd_erpm,
+             s.pos_integ_a,
+             s.pos_erpm,
+             s.erpm,
+             s.velpos_erpm,
+             s.adv_deg,
+             (cfg != 0) ? ((float)(s.tick - s.hall_edge_tick) / (cfg->pwm_freq / 1000.0f))
+                        : 0.0f,
+             (int)s.move,
+             (unsigned)s.jump_cnt,
+             s.velwin_erpm,
+             (int)s.hold,
+             (int)s.give,
+             (int)s.block,
+             (unsigned)s.hop_cnt,
+             (unsigned)s.timed_phase,
+             (unsigned)s.settle,
+             s.td_verr, s.td_ff, s.td_trim, s.td_vobs,
+             (int)s.pwm_idle_off);
     }
 
     /* ---- [ANG] 10ms(INFO 级, 默认不打印; 要看把 log.h 的等级调到 INFO) ---- */
     if ((now - s_last_ang_ms[mot]) >= 10U) {
-        if (g_foc.state == FOC_STATE_ALIGN ||
-            g_foc.state == FOC_STATE_STARTUP ||
-            g_foc.state == FOC_STATE_CURRENT_LOOP ||
-            g_foc.state == FOC_STATE_SPEED_LOOP ||
-            g_foc.state == FOC_STATE_POSITION_LOOP) {
+        if (s.state == FOC_STATE_ALIGN ||
+            s.state == FOC_STATE_STARTUP ||
+            s.state == FOC_STATE_CURRENT_LOOP ||
+            s.state == FOC_STATE_SPEED_LOOP ||
+            s.state == FOC_STATE_POSITION_LOOP) {
             s_last_ang_ms[mot] = now;
             LOGI("[ANG] %u,%u,%d,%d,%d,%.2f,%.4f,%.1f\r\n",
                  (unsigned)s_log_seq++,
                  (unsigned)(mot + 1U),
-                 (int)g_foc.state,
-                 (int)g_foc.hall.state,
-                 (int)g_foc.angle.synced,
-                 g_foc.angle.theta * 57.29577951f,
+                 (int)s.state,
+                 (int)s.hall_state,
+                 (int)s.synced,
+                 s.elec_theta_deg,
                  mech,
-                 g_sensor.GetErpm(&g_foc));
+                 s.erpm);
         }
     }
 }
@@ -835,29 +848,22 @@ static void App_ReportMain(uint32_t now)
  * ========================================================================== */
 
 /* 20kHz: 三相电流到齐 ⇒ 换算电流 → 传感器轮询 → 控制环
-   ★ 双电机: 由 bsp 的 ADC 注入完成回调按 mot 分别调用, 在这里用显式指针
-   foc = &g_foc_inst[mot], 不依赖 s_cur(主循环随时会改它)。 */
+   ★ 双电机: 由 bsp 的 ADC 注入完成回调按 mot 分别调用; 中断里**不碰** s_cur/
+   s_sel(主循环随时会改), 也不持有任何 FOC_Control_t 指针。 */
 void App_OnCurrentSample(uint8_t mot)
 {
-    FOC_Control_t *foc;
     uint16_t ru = 0U, rv = 0U, rw = 0U;
     uint8_t ph;
 
     if (mot >= CFG_MOTOR_NUM) { return; }
-    foc = &g_foc_inst[mot];
-    ph  = s_meas_phases[mot];
+    ph = s_meas_phases[mot];
 
     BSP_ADC_GetCurrentRaw(mot, &ru, &rv, &rw);
 
     if (s_off_ok[mot]) {
-        /* ★ 2026-10-24: 把 vref/((res-1)*scale)*sign 折成一个常数。
-           原来每相要除两次(3 相 × 2 = 6 次 VDIV ≈ 0.5us/拍), 现在只乘一次。 */
-        static float s_i_k[CFG_MOTOR_NUM];
-        if (s_i_k[mot] == 0.0f) {
-            const float scale_m = foc->config.shunt_r * foc->config.op_gain;
-            const float res     = (float)foc->config.adc_resolution;
-            s_i_k[mot] = foc->config.current_sign * foc->config.vref / ((res - 1.0f) * scale_m);
-        }
+        /* ★ 2026-10-24: 把 vref/((res-1)*scale)*sign 折成一个常数(s_scal 在
+           App_Init 里算好), 中断里只乘一次。 */
+        const float k = s_scal[mot].k_amp_per_lsb;
 
         float ou = (float)s_off_u[mot];
         float ov = (float)s_off_v[mot];
@@ -867,7 +873,7 @@ void App_OnCurrentSample(uint8_t mot)
            原因见 s_offo_* 的注释: 标定态是"下管全通", idle-off 是"六路全关",
            运放共模不同 ⇒ 静止时读出 ~0.6A 假矢量。全关断时电机里没有电流,
            所以可以放心把零点跟踪到当前读数(一阶低通, tau = 128 拍 = 6.4ms)。 */
-        if (FOC_Control_GetPwmIdleOffActive(mot) != 0U) {
+        if (FOC_App_GetPwmIdleOffActive(mot) != 0U) {
             s_ofq_u[mot] += ((((int32_t)ru) << 8) - s_ofq_u[mot]) >> 7;
             s_ofq_v[mot] += ((((int32_t)rv) << 8) - s_ofq_v[mot]) >> 7;
             s_ofq_w[mot] += ((((int32_t)rw) << 8) - s_ofq_w[mot]) >> 7;
@@ -880,9 +886,9 @@ void App_OnCurrentSample(uint8_t mot)
         }
 
         /* 未实测的那一路: raw 与零点都恒为 0 ⇒ 先算成 0, 下面再按基尔霍夫补上 */
-        float iu = ((float)ru - ou) * s_i_k[mot];
-        float iv = ((float)rv - ov) * s_i_k[mot];
-        float iw = ((float)rw - ow) * s_i_k[mot];
+        float iu = ((float)ru - ou) * k;
+        float iv = ((float)rv - ov) * k;
+        float iw = ((float)rw - ow) * k;
 
         if (ph == CFG_MEAS_PHASES_B) {
             iu = -(iv + iw);          /* 电机 B 测 V/W ⇒ 推 U */
@@ -892,14 +898,13 @@ void App_OnCurrentSample(uint8_t mot)
             iv = -(iu + iw);
         }
 
-        foc->current.u = iu;
-        foc->current.v = iv;
-        foc->current.w = iw;          /* 三相和恒为 0(基尔霍夫不变量) */
+        /* 三相和恒为 0(基尔霍夫不变量) */
+        FOC_App_SetPhaseCurrents(mot, iu, iv, iw);
     }
 
     if (s_foc_loop_en[mot]) {
-        g_sensor.Poll(foc);                          /* 霍尔轮询/边沿检测(20kHz) */
-        FOC_Control_Run(foc, 1.0f / CFG_CTRL_FREQ_HZ);
+        /* 传感器轮询 + 控制环(门面内部做 g_sensor.Poll + FOC_Control_Run) */
+        FOC_App_Run(mot, 1.0f / CFG_CTRL_FREQ_HZ);
     }
 }
 
@@ -948,8 +953,8 @@ void App_OnWaveTick(void)
 {
     static float   s_viu = 0.0f;
     static uint8_t s_vfirst = 1U;
-    /* ★ 中断里不能用 s_cur 宏上下文: 取一份局部指针, 主循环改 s_sel 也不会踩到 */
-    const FOC_Control_t *f = &g_foc_inst[s_sel];
+    /* ★ 中断里不碰 s_cur 宏上下文, 也不持有实例指针; 只取一份快照 */
+    FOC_AppSnap_t s;
     const uint8_t mot = s_sel;
 
     if (VOFA_GetEnable() == 0U) {
@@ -957,10 +962,11 @@ void App_OnWaveTick(void)
         return;
     }
 
+    FOC_App_GetSnap(mot, &s);
     {
-        float iu = f->current.u;
-        float iv = f->current.v;
-        float iw = f->current.w;
+        float iu = s.iu;
+        float iv = s.iv;
+        float iw = s.iw;
 
         /* U 相一阶低通(只用来看 ch1 与 ch2 的差, 不参与任何控制) */
         if (s_vfirst != 0U) {
@@ -978,14 +984,14 @@ void App_OnWaveTick(void)
         (void)iw;
         VOFA_Send5(iu,                                   /* ch1 原始  */
                    s_viu,                                /* ch2 滤波  */
-                   f->current_loop.iq_ref * (float)f->torque_dir, /* ch3 指令 */
-                   FOC_Control_GetPosErpm(mot) * 1.5f,   /* ch4 vsp   */
-                   g_sensor.GetMechDeg(f));              /* ch5 Pos   */
+                   s.iq_ref_applied,                     /* ch3 指令 */
+                   s.pos_erpm * 1.5f,                    /* ch4 vsp   */
+                   s.mech_deg);                          /* ch5 Pos   */
 #else
         (void)s_viu;
         VOFA_Send5(iu, iv, iw,
-                   FOC_Control_GetPosErpm(mot) * 1.5f,
-                   g_sensor.GetMechDeg(f));
+                   s.pos_erpm * 1.5f,
+                   s.mech_deg);
 #endif
     }
 }
@@ -1001,14 +1007,17 @@ static void App_PrintBanner(void)
          (double)(CFG_PWM_FREQ_HZ / 1000.0f), (double)(CFG_CTRL_FREQ_HZ / 1000.0f),
          (unsigned)CFG_MOTOR_NUM);
     LOGD("[FW] build %s\r\n", FW_BUILD_TAG);
-    LOGD("[FW] sensor=%s\r\n", g_sensor.name);
+    LOGD("[FW] sensor=%s\r\n", FOC_App_GetSensorName());
     LOGD("[FW] M1=TIM1/ADC1+2/OPAMP1(U1)+2(V1)/HALL PA15,PB3,PA9 | M2=TIM8/ADC4+5/OPAMP6(V2)+5(W2)/HALL PA0,PC12,PA2\r\n");
 }
 
 static void App_PrintKeys(void)
 {
+    FOC_AppSnap_t s;
+
+    FOC_App_GetSnap(s_sel, &s);
     LOGD("[MAIN] FOC ready (IDLE). M%u selected. dir_rev=%d torque_dir=%d. 's'=open-loop test  'c'=manual hall verify\r\n",
-         (unsigned)(s_sel + 1U), (int)g_foc.config.hall_dir_rev, (int)g_foc.torque_dir);
+         (unsigned)(s_sel + 1U), (int)s.hall_dir_rev, (int)s.torque_dir);
     LOGD("[MAIN] Keys: x=switch motor A/B (命令/日志/波形都跟着切换)\r\n");
     LOGD("[MAIN] Keys: o=MANUAL  u/i=V+/-0.01  n/m=V+/-0.05  h/l=freq +/-1Hz  f=dir  t=stop\r\n");
     LOGD("[MAIN] Keys: s=auto V/f test  p=PWM smoke test  r=re-align  D=dir_rev(cap)  y=torque\r\n");
@@ -1038,8 +1047,8 @@ static void App_BootWindow(void)
         BSP_Time_DelayMs(10);
     }
     if (start_ol) {
-        FOC_Control_StartOpenLoopTest(&g_foc, CFG_OL_TEST_HZ, CFG_OL_TEST_AMP_A,
-                                      CFG_OL_TEST_MS);
+        FOC_App_StartOpenLoopTest(s_cur, CFG_OL_TEST_HZ, CFG_OL_TEST_AMP_A,
+                                  CFG_OL_TEST_MS);
     }
 }
 
@@ -1050,14 +1059,34 @@ void App_Init(void)
 
     (void)s_log_seq;      /* [ANG] 是 INFO 级(默认编译掉) ⇒ 序号可能没人用 */
 
-    /* ---- 1) 两台电机的控制上下文/参数 ---- */
+    /* ---- 0) 把两个 ISR 钩子交给 bsp(打断 bsp→app 的反向依赖, 见 bsp.h) ----
+       必须在启动 ADC 注入采样之前注册, 否则第一拍中断里钩子是空的。 */
+    BSP_SetSampleHook(App_OnCurrentSample);
+    BSP_SetWaveHook(App_OnWaveTick);
+
+    /* ---- 1) 两台电机的控制上下文/参数(实例归 foc 层所有, 这里只装配参数) ---- */
     for (m = 0U; m < CFG_MOTOR_NUM; m++) {
+        const FOC_Config_t *c;
+
         App_ConfigDefaults(m, &config);
-        FOC_Control_Init(&g_foc_inst[m], &config);
+        FOC_App_Attach(m, &config);
+
+        /* 采样链路常数(原来看门狗式地在 ISR 里第一次算, 现在一次性算好) */
+        c = FOC_App_GetConfig(m);
+        s_scal[m].pwm_freq = (c != 0) ? c->pwm_freq : CFG_CTRL_FREQ_HZ;
+        if (c != 0) {
+            const float scale_m = c->shunt_r * c->op_gain;
+            const float res     = (float)c->adc_resolution;
+            s_scal[m].k_amp_per_lsb =
+                c->current_sign * c->vref / ((res - 1.0f) * scale_m);
+        } else {
+            s_scal[m].k_amp_per_lsb = 0.0f;
+        }
+
         s_last_mech[m] = 1.0e9f;
         s_last_tgt[m]  = 1.0e9f;
     }
-    FOC_App_Init(&g_foc_inst[0]);   /* 力矩档/速度档(两台共用)回到默认 */
+    FOC_App_Init();                 /* 力矩档/速度档(两台共用)回到默认 */
 
     s_cur = 0U;
     s_sel = 0U;
@@ -1086,14 +1115,14 @@ void App_Init(void)
     /* 开机**不自动进 ALIGN**(维修阶段自动驱动桥臂会把带故障的半桥一直烧着),
        必须按键才启动: s=自动 V/f / o=手动开环 / p=PWM 烟测 */
     for (m = 0U; m < CFG_MOTOR_NUM; m++) {
-        g_foc_inst[m].flags.enabled = 0U;
-        FOC_Control_SetState(&g_foc_inst[m], FOC_STATE_IDLE);
+        FOC_App_SetEnabled(m, 0U);
+        FOC_App_SetState(m, FOC_STATE_IDLE);
     }
     App_PrintKeys();
 
     App_BootWindow();
 
-    if (!s_hall_verify && !g_foc.ol_active) {
+    if (!s_hall_verify && !FOC_App_IsOpenLoopActive(s_cur)) {
         LOGD("[MAIN] IDLE - NOT auto-started. press 'x' to select M1/M2, then 'o'/'s'/'p'\r\n");
     }
 
@@ -1154,12 +1183,12 @@ static void App_ReportProf(uint32_t now)
         /* ★ 2026-10-24: 一拍三段拆分计时(DWT), 用来定位最坏一拍的归属
            ⚠ 上次只计 LAW, 但打印时实参顺序写成 idle→LAW, 而格式串是 LAW→idle
              ⇒ 整段数字错位(日志里出现 avg=5.10002us 这种)。此处一并纠正。 */
-        FOC_SplitProf_t sp;
+        FOC_AppSplitProf_t sp;
         sp.pre_avg = 0U; sp.pre_max = 0U; sp.pre_n = 0U;
         sp.ang_avg = 0U; sp.ang_max = 0U; sp.ang_n = 0U;
         sp.law_avg = 0U; sp.law_max = 0U; sp.law_n = 0U;
         sp.cur_avg = 0U; sp.cur_max = 0U; sp.cur_n = 0U;
-        FOC_Control_TakeSplitProf(s_sel, &sp);
+        FOC_App_TakeSplitProf(s_sel, &sp);
         uint32_t pre_avg = App_CycToUsX100(sp.pre_avg);
         uint32_t pre_max = App_CycToUsX100(sp.pre_max);
         uint32_t ang_avg = App_CycToUsX100(sp.ang_avg);
@@ -1219,7 +1248,7 @@ static void App_PollPwmEvent(void)
     for (m = 0U; m < CFG_MOTOR_NUM; m++) {
         int32_t pos_mdeg = 0;
         int32_t err_mdeg = 0;
-        uint8_t ev = FOC_Control_TakePwmEvent(m, &pos_mdeg, &err_mdeg);
+        uint8_t ev = FOC_App_TakePwmEvent(m, &pos_mdeg, &err_mdeg);
 
         if (ev == 1U) {
             LOGD("[PWM] M%u idle-off @Pos=%ldmdeg (silent hold)\r\n",

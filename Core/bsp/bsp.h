@@ -59,6 +59,12 @@ uint8_t  BSP_Hall_ReadSector(uint8_t mot, uint8_t *u, uint8_t *v, uint8_t *w);
 uint32_t BSP_Time_Ms(void);
 void     BSP_Time_DelayMs(uint32_t ms);
 
+/* 自由运行的 CPU 周期计数(每 HCLK 周期 +1, 32 位回绕)。
+   用途: 控制层做"这段代码花了多少拍"的分段计时。
+   ★ 为什么不直接读 DWT->CYCCNT: 那是 Cortex-M3/M4/M7 的私有外设, 换到
+     M0/M23 就没有; 由 bsp 提供这层抽象后, 换芯片只改这里。 */
+uint32_t BSP_Cycle_Now(void);
+
 /* ==========================================================================
  * 串口(异步发送, 用于 VOFA 波形/调试)
  * ========================================================================== */
@@ -96,6 +102,20 @@ void     BSP_Prof_Init(void);
 void     BSP_Prof_RecordIsr(uint32_t cyc);    /* 在控制中断里调用 */
 void     BSP_Prof_RecordWave(uint32_t cyc);   /* 在 TIM6 中断里调用 */
 void     BSP_Prof_Take(BSP_Prof_t *out);      /* 主循环调用: 读并清零, 开新窗口 */
+
+/* ==========================================================================
+ * 中断钩子注册
+ * --------------------------------------------------------------------------
+ * ★ 2026-12-06 架构: bsp 以前直接 #include "app.h" 调 App_OnCurrentSample /
+ *   App_OnWaveTick, 形成 bsp → app 的**反向依赖**(依赖环 bsp→app→bsp)。
+ *   现在改成"由 app 主动注册回调": bsp 只认识这两个函数指针类型, 不认识 app。
+ *   必须在内核中断使能之前(BSP_Init 之后、启动采样之前)注册好。
+ * ========================================================================== */
+typedef void (*BSP_SampleHook_t)(uint8_t mot); /* 20kHz: 该电机三相电流到齐 */
+typedef void (*BSP_TickHook_t)(void);          /* 1kHz : 波形/节拍任务 */
+
+void     BSP_SetSampleHook(BSP_SampleHook_t fn);
+void     BSP_SetWaveHook(BSP_TickHook_t fn);
 
 /* ==========================================================================
  * 延迟日志队列(配合 log.h 的 LOG_Printf)

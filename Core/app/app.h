@@ -7,7 +7,9 @@
 #ifndef __APP_H__
 #define __APP_H__
 
-#include "main.h"
+/* ★ 2026-12-06 (P3): 只需要 <stdint.h>。原来 include "main.h" 会让每一个
+   include app.h 的文件都拿到 stm32g4xx_hal.h —— 应用层接口不该带芯片头。 */
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {

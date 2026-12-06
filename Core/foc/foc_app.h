@@ -12,9 +12,12 @@
   * 典型用法:
   *     FOC_AppTuning_t cfg = { .torque_a = 3.0f, .speed_deg_s = 240.0f };
   *     FOC_App_SetTuning(&cfg);                // 设一次, 之后一直生效
-  *     FOC_App_MoveTo(180.0f, 0.0f, 0.0f);     // 按当前速度档走到 180°
-  *     FOC_App_MoveTo(0.0f, 600.0f, 0.0f);     // 这一动用 600°/s
-  *     FOC_App_MoveTo(90.0f, 0.0f, 1.5f);      // 这一动限时 1.5s(时长优先)
+  *     FOC_App_MoveTo(0, 180.0f, 0.0f, 0.0f);  // 电机 0 按当前速度档走到 180°
+  *     FOC_App_MoveTo(1, 0.0f, 600.0f, 0.0f);  // 电机 1 这一动用 600°/s
+  *     FOC_App_MoveTo(0, 90.0f, 0.0f, 1.5f);   // 这一动限时 1.5s(时长优先)
+  *
+  * ★ 2026-12-06 (P3): 所有和"某一台电机"相关的接口都带 mot(0/1) ——
+  *   电机实例归 foc 层所有, 上层只有索引。
   *
   * ============================================================================
   * 硬件链路(实测值, 见 FOC_App_GetHw())
@@ -48,6 +51,26 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* ★ 2026-10-11ak "默认目标"的定时轨迹时长: 数字键/`z` 按目标一键到位时,
+   ≤360° 的移动统一按这个时长走 4 段轨迹(加速 2/9 + 匀速 3/9 + 减速 2/9 +
+   逼近 2/9), 而不是靠"速度环 + 长距爬行"的旧律(旧律在齿槽上是一跳一跳的)。
+   ★★ 2026-10-17 1.0 → 1.5s(用户要求"更平滑"): 实测 270°/360° 的 1s 轨迹里
+   `tv`(轨迹位置误差) 会摆 ±20~38° —— 读数滞后 + 中速段测速不可信导致跟踪不上,
+   进而环路饱和、速度忽快忽慢。拉到 1.5s 后需要的加速度/巡航速度都降到 ~2/3
+   (360° 的巡航从 624 → 408°/s), 跟踪误差和读数摆动明显变小。
+   代价: 长行程慢 0.5s; 想要快就用命令 `t<角度> d<秒>` 单独指定。
+   (★ 2026-12-06 P3: 从 foc_control.h 搬到这里 —— 它是**应用层调参量**,
+    上层不该为了一个常量去认识 FOC_Control_t。) */
+#define FOC_POS_DEFAULT_TM_S   0.85f   /* ★ cal30: 0.8→0.85s
+                                          Tmin(360°) = 1.8×360/VMAX(800) = 0.81s
+                                          ⇒ 0.8 小于它 ⇒ 每按一次都刷一条
+                                          "[TM] 0.8s too short -> use 0.81s"。
+                                          0.85 越过了该门槛, 警告自然消失。
+                                          历史: 407°/s 正好卡在本机齿槽"过不去"
+                                          门槛上(384~681°/s) ⇒ 15° 一顿一顿;
+                                          1.0s ⇒ v_cruise≈632°/s, 用户实测
+                                          "平滑很多"; 1.5s 又太慢故未采用。 */
 
 /* ---- 力矩档(A): 位置环允许输出的最大 q 轴电流 ---------------------------- */
 #define FOC_APP_TORQUE_DEF_A     3.00f   /* 2026-10-25 A2e: 2.50 → 3.00
@@ -91,8 +114,7 @@ typedef struct {
     float range_neg_a;    /* 负方向可测上限(A) */
 } FOC_AppHw_t;
 
-/* ------------------------------------------------------------------------ */
-void    FOC_App_Init(FOC_Control_t *foc);       /* 开机调用一次, 之后其它接口才有效 */
+/* ---------------------------------------------------------------- */
 
 /* 力矩档 / 速度档: 一次设两个(任一字段 <=0 = 不改) */
 uint8_t FOC_App_SetTuning(const FOC_AppTuning_t *cfg);
@@ -126,21 +148,158 @@ uint8_t FOC_App_TakeMoveStats(uint8_t motor, int32_t *max_tv_mdeg, int32_t *max_
      speed_deg_s: 本次巡航速度(°/s); <=0 ⇒ 用当前速度档
      dur_s      : 本次总时长(s);     >0 ⇒ **优先用时长**(此时忽略 speed)
    返回 1 = 已接受并开始执行; 0 = 参数非法/未初始化(目标无效或已在目标上) */
-uint8_t FOC_App_MoveTo(float target_deg, float speed_deg_s, float dur_s);
+uint8_t FOC_App_MoveTo(uint8_t mot, float target_deg, float speed_deg_s, float dur_s);
 
 /* 反算: 走 dist_deg 需要多少秒(按当前/给定速度), 用于上位机预估 */
 float   FOC_App_EstimateTime(float dist_deg, float speed_deg_s);
 
 /* 硬件链路实测参数(需要传入零电流 ADC 码值, 例如 [ADCR] 里的 offU) */
-void    FOC_App_GetHw(uint16_t zero_counts, FOC_AppHw_t *out);
+void    FOC_App_GetHw(uint8_t mot, uint16_t zero_counts, FOC_AppHw_t *out);
 
 /* ---- 只读状态查询(给上层轮询用) ------------------------------------------ */
 /* 当前机械角度(多圈、可负)。上电/重新标定后原点会重置, 上层需自己幂等 */
-float   FOC_App_GetPos(void);
+float   FOC_App_GetPos(uint8_t mot);
 /* 1 = 已在目标容差内且停住(arrive_ms 消抖已过); 0 = 还在走/已超差 */
-uint8_t FOC_App_Arrived(void);
+uint8_t FOC_App_Arrived(uint8_t mot);
 /* 1 = 处于 FAULT 状态(过流/跑飞), 需重新标定(按 'r' 或上层重发标定流程) */
-uint8_t FOC_App_IsFault(void);
+uint8_t FOC_App_IsFault(uint8_t mot);
+
+/* ==========================================================================
+ * ★★★ 2026-12-06 (架构评审 P3) 双电机控制门面
+ * --------------------------------------------------------------------------
+ *  背景: 原来 app.c 除了 49 处直接调 FOC_Control_xxx(), 还直接读
+ *        FOC_Control_t 的 ~40 个字段做日志(状态机/三个环/观测器/开环测试…)。
+ *        ⇒ "应用层"实际上被 FOC 的内部数据结构焊死, 想动控制层先得改日志。
+ *
+ *  现在分三类接口把这条缝堵上:
+ *    ① **动作**: FOC_App_<Verb>(mot, ...)  —— 全部按电机索引, 实例归 foc 层所有
+ *    ② **快照**: FOC_App_GetSnap(mot, &snap) —— 一条结构体覆盖日志要的全部量
+ *    ③ **配置**: FOC_App_GetConfig(mot) —— 只暴露纯数据的 FOC_Config_t
+ *
+ *  ⚠ app 层从此**不持有** FOC_Control_t, 也不再 include foc_control.h。
+ * ========================================================================== */
+
+/* 实例生命周期(实例数组在 foc 层内部, 上层拿不到指针) */
+void    FOC_App_Attach(uint8_t mot, const FOC_Config_t *cfg); /* 装配配置 + 清状态 */
+void    FOC_App_Init(void);          /* 力矩档/速度档回默认(两台共用) */
+void    FOC_App_Run(uint8_t mot, float dt_s); /* 20kHz 一拍: 传感器轮询 + 控制环 */
+
+/* 采样链路: ISR 把三相电流写进去 / 主循环把母线电压写进去 */
+void    FOC_App_SetPhaseCurrents(uint8_t mot, float iu, float iv, float iw);
+void    FOC_App_SetBusVolts(uint8_t mot, float v);
+
+/* 状态机 / 命令 */
+FOC_State_t FOC_App_GetState(uint8_t mot);
+uint32_t    FOC_App_GetFaultCode(uint8_t mot);
+const FOC_Config_t *FOC_App_GetConfig(uint8_t mot);
+const char *FOC_App_GetSensorName(void);   /* 位置传感器驱动的名字(日志用) */
+uint8_t     FOC_App_IsOpenLoopActive(uint8_t mot);
+void    FOC_App_SetEnabled(uint8_t mot, uint8_t en);
+void    FOC_App_SetState(uint8_t mot, FOC_State_t st);
+/* 只清故障码(+可选设 enabled), 不动状态机 —— 手动盘轴验证等场合用 */
+void    FOC_App_ClearFault(uint8_t mot, uint8_t enabled);
+/* 强制作到 IDLE: 清故障 + enabled=0 + 关断三相输出(不进 ALIGN) */
+void    FOC_App_ForceIdle(uint8_t mot);
+void    FOC_App_ClearFaultAndAlign(uint8_t mot, uint8_t reset_target);
+void    FOC_App_SetPosTarget(uint8_t mot, float target_deg);
+void    FOC_App_SetTimedTarget(uint8_t mot, float target_deg, float dur_s);
+void    FOC_App_FlipTorqueDir(uint8_t mot);
+void    FOC_App_FlipHallDir(uint8_t mot);
+
+/* 自检 / 手动开环 / 探针 */
+void    FOC_App_StartOpenLoopTest(uint8_t mot, float hz, float amp_a, uint32_t dur_ms);
+void    FOC_App_StopOpenLoopTest(uint8_t mot, const char *reason);
+void    FOC_App_FlipOpenLoopDir(uint8_t mot);
+void    FOC_App_StartPwmSmokeTest(uint8_t mot);
+void    FOC_App_StartManualTest(uint8_t mot);
+void    FOC_App_ManualAdjust(uint8_t mot, float dv, float dhz);
+void    FOC_App_SetTorqueProbe(uint8_t mot, float iq_a, uint32_t dur_ms);
+
+/* 到位静音 */
+void    FOC_App_SetPwmIdleOff(uint8_t mot, uint8_t en);
+uint8_t FOC_App_GetPwmIdleOff(uint8_t mot);       /* 1 = 功能开启 */
+uint8_t FOC_App_GetPwmIdleOffActive(uint8_t mot); /* 1 = 当前已关断 */
+
+/* 一拍拆分计时 / 静音事件(都是"读即清", 供主循环打印) */
+typedef struct {
+    uint32_t pre_avg, pre_max, pre_n;
+    uint32_t ang_avg, ang_max, ang_n;
+    uint32_t law_avg, law_max, law_n;
+    uint32_t cur_avg, cur_max, cur_n;
+} FOC_AppSplitProf_t;
+
+void    FOC_App_TakeSplitProf(uint8_t mot, FOC_AppSplitProf_t *out);
+uint8_t FOC_App_TakePwmEvent(uint8_t mot, int32_t *pos_mdeg, int32_t *err_mdeg);
+
+/* ---- 运行状态快照(日志/诊断的唯一入口) -------------------------------- */
+typedef struct {
+    /* 状态机 */
+    uint8_t   state;            /* FOC_State_t */
+    uint8_t   fault;
+    uint32_t  fault_code;
+    uint32_t  tick;             /* 控制拍计数 */
+    int8_t    torque_dir;
+    uint8_t   hall_dir_rev;
+
+    /* 位置 / 角度(全部已换算好, 上层不用再碰观测器) */
+    float     mech_deg;         /* 机械角(多圈, °) */
+    float     elec_theta_deg;   /* 电流矢量用的电角度(°) */
+    float     adv_deg;          /* 扇区内进角(°) */
+    float     target_deg;
+    float     pos_err_deg;
+    float     arrive_tol_deg;
+    uint8_t   arrived;
+    uint8_t   synced;
+    uint8_t   hall_state;
+    uint32_t  hall_edge_tick;
+    uint8_t   sector;           /* 传感器扇区(霍尔 1..6) */
+    float     erpm;             /* 传感器滤波转速(eRPM) */
+
+    /* 电流 / 电压 / 占空比 */
+    float     iu, iv, iw, vbus;
+    float     id, iq;
+    float     iq_ref_applied;   /* 实际施加的 q 轴指令(已乘 torque_dir) */
+    float     vd, vq;
+    float     du, dv, dw;
+
+    /* 速度环 */
+    float     spd_ref_erpm;
+    float     spd_erpm;
+
+    /* 位置环诊断 */
+    float     pos_integ_a;
+    float     pos_erpm;
+    float     velpos_erpm;
+    float     velwin_erpm;
+    uint8_t   move;
+    uint16_t  jump_cnt;
+    uint8_t   hold;
+    uint8_t   give;
+    uint8_t   block;
+    uint8_t   settle;
+    uint16_t  hop_cnt;
+    uint8_t   timed_phase;      /* 0=无轨迹, 1..9=轨迹段号 */
+
+    /* 定时轨迹诊断 */
+    float     td_verr, td_ff, td_trim, td_vobs;
+
+    /* 到位静音 */
+    uint8_t   pwm_idle_off;
+
+    /* 开环测试 / 手动开环 */
+    uint8_t   ol_active;
+    uint8_t   ol_manual;
+    float     ol_man_v;
+    float     ol_man_hz;
+    int8_t    ol_dir;
+    float     ol_theta_deg;
+    float     ol_i_meas;
+    float     ol_v_amp;
+    uint32_t  ol_tick;
+    uint8_t   ol_phase;
+} FOC_AppSnap_t;
+
+void    FOC_App_GetSnap(uint8_t mot, FOC_AppSnap_t *out);
 
 #ifdef __cplusplus
 }

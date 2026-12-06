@@ -7,8 +7,9 @@
 #include "transform.h"
 #include "pid.h"
 #include "sensor.h"      /* 位置传感器抽象: ALIGN 零点标定走 g_sensor(换编码器不用改这里) */
+#include "bsp.h"         /* 只为 BSP_Cycle_Now()(分段计时) —— DWT 的抽象层 */
 #include "log.h"
-#include "board_config.h"   /* 仅为拿 CMSIS 的 DWT(CYCCNT) 做分段计时(2026-10-24) */
+#include "motor_config.h"  /* 电机/控制参数(A/B 相电流拓扑等); 不含任何 HAL */
 #include <math.h>
 #include <string.h>
 
@@ -252,6 +253,8 @@ static FOC_Priv_t s_priv[CFG_MOTOR_NUM];
 
 /* 把一台电机的内部状态恢复成上电默认值(只由 FOC_Control_Init 调用) */
 static void FOC_Priv_Reset(uint8_t mi);
+/* ★ 2026-12-06 (P1): 状态进入动作集中定义在文件后半, 先声明 */
+static void FOC_State_OnEnter(FOC_Control_t *foc, FOC_State_t state);
 
 
 /* ---- 各状态的执行体(每拍一个) ---- */
@@ -515,6 +518,8 @@ void FOC_Control_Init(FOC_Control_t *foc, const FOC_Config_t *config)
        现场若发现方向相反或跑飞, 按 'y' 现场翻转即可。 */
     foc->torque_dir = 1;
 
+    /* ★ 初始化时直接落状态(不经 SetState): 这里还没有跑控制拍, 不需要进入动作。
+       SetState 的 fault 守卫依赖 flags, 而 flags 在上面刚清过, 两者等价。 */
     foc->state = FOC_STATE_IDLE;
     foc->tick = 0;
     foc->fault_code = 0;
@@ -797,10 +802,9 @@ static void FOC_DoAlign(FOC_Control_t *foc, float dt_s)
             foc->flags.enabled = 0;
             return;
         }
-        foc->state = FOC_STATE_STARTUP;
-        foc->startup_tick = foc->tick;
-        foc->current_loop.id_ref = 0.0f;
-        foc->current_loop.iq_ref = foc->config.startup_current;
+        /* ★ 2026-12-06 (P1): 进入动作集中到 FOC_Control_SetState 里
+           (STARTUP 的进入动作 = 起 startup_tick + 设定启动电流) */
+        FOC_Control_SetState(foc, FOC_STATE_STARTUP);
     }
 }
 
@@ -849,52 +853,22 @@ static void FOC_DoStartup(FOC_Control_t *foc, float dt_s)
     if (foc->angle.synced &&
         foc->hall.state >= 1U && foc->hall.state <= 6U &&
         elapsed > (300U * FOC_TICKS_PER_MS) && fabsf(erpm) > 8.0f) {
-        float pos;
         foc->startup_done = 1;
         foc->flags.hall_synced = 1;
-        foc->state = FOC_STATE_POSITION_LOOP;
-        foc->current_loop.id_ref = 0.0f;
-        foc->current_loop.iq_ref = 0.0f;
-        CurrentLoop_ResetInteg(&foc->current_loop);
-        SpeedLoop_ResetInteg(&foc->speed_loop);
-        /* 以交接点为机械零点: 先让观测器按当前扇区产出一拍 theta(把相位
-           展开器对齐到扇区角), 再清零连续电角度. 否则 I-F 期间被开环直接
-           改写的 theta 会在交接后第一次展开时被当成一次大跳变. */
-        (void)AngleObserver_GetTheta(&foc->angle, &foc->hall, foc->tick,
-                                     foc->config.pwm_freq, FOC_TICKS_PER_S, 1.0f, 1, NULL);
-        /* 2026-10-11c: 位置现在是绝对值算法, 清零要搬参考点(写 elec_acc_deg
-           会在下一拍被覆盖) */
-        AngleObserver_ZeroPos(&foc->angle);
-        /* 多边沿测速历史一起清掉: I-F 期间 elec_acc_deg 没在更新, 旧历史
-           算出来的差值是无意义的 */
-        for (int i = 0; i < 4; i++) {
-            foc->angle.edge_hist_tick[i] = 0U;
-            foc->angle.edge_hist_acc[i]  = 0.0f;
-        }
-        foc->angle.edge_hist_idx = 0U;
-        /* ★ 10-11k: 把模型速度也清零。I-F 拖转刚结束的"速度"是开环给的,
-           交接到闭环后转子靠摩擦减速(≈290°/s²), 而模型会带着这个旧速度
-           继续指数衰减地"爬"—— 实测爬了 9.4°机械(0.6 个扇区) ⇒ 位置读数
-           过量、位置环去反推一个其实已经停住的转子(持续振动 + 顶久了塴出去)。 */
-        foc->angle.omega       = 0.0f;
-        foc->angle.omega_filt  = 0.0f;
-        foc->angle.alpha_filt  = 0.0f;
-        pos = AngleObserver_GetMechDeg(&foc->angle, foc->config.pole_pairs);
-        /* 2026-10-01: 以前这里无条件把目标清成"原地保持 0°", 于是 ALIGN/
-           STARTUP(~0.6s)期间按的数字键会被静默丢掉 —— 实测"按 r 后马上按 1
-           电机没反应"就是这个。现在只要用户在这轮里设过目标就保留它。 */
-        if (!foc->pos_target_user_set) {
-            foc->pos_target_deg_cmd = pos;
-        }
+        /* ★ 2026-12-06 (P1): 交接的全部清零/零点动作集中在
+           FOC_State_OnEnter(POSITION_LOOP) —— 原来这一大段内联在状态赋值处,
+           换状态的人根本不会想到还要做这些。 */
+        FOC_Control_SetState(foc, FOC_STATE_POSITION_LOOP);
         LOGD("[STARTUP] Synced erpm=%d hold@%dmdeg\n",
-             (int)erpm, (int)(pos * 1000.0f));
+             (int)erpm,
+             (int)(AngleObserver_GetMechDeg(&foc->angle, foc->config.pole_pairs)
+                   * 1000.0f));
         return;
     }
 
     if (elapsed > max_ms * FOC_TICKS_PER_MS) {
         LOGW("[STARTUP] Timeout, hall not synced\n");
-        foc->state = FOC_STATE_FAULT;
-        foc->fault_code = 0x0002;
+        FOC_Control_SetFault(foc, 0x0002);
     }
 }
 
@@ -2249,7 +2223,7 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
     int8_t saved_torque;
     uint32_t err_run = 0U;   /* "err 已连续超差"的拍数(见下面的堵转看门狗) */
 
-    s_pre_t0 = DWT->CYCCNT;  /* ★ 拆分计时: PRE 段的起点 */
+    s_pre_t0 = BSP_Cycle_Now();  /* ★ 拆分计时: PRE 段的起点 */
     /* ★ 2026-10-11ag "机构推不动"只当 3s, 之后自动重试(见 POS_BLOCK_RETRY_TICKS) */
     if (s_pos_blocked_hard &&
         (foc->tick - s_pos_block_tick) > POS_BLOCK_RETRY_TICKS) {
@@ -2260,9 +2234,9 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
     /* ---- PRE 段(每拍): 角度更新 ----
        Park 变换用的电角度必须每拍都新, 否则电流矢量会滞后一个分频周期。 */
     {
-        uint32_t at0 = DWT->CYCCNT;      /* ★ 角度更新单独计时(ANG) */
+        uint32_t at0 = BSP_Cycle_Now();      /* ★ 角度更新单独计时(ANG) */
         FOC_UpdateAngle(foc, &erpm_now);
-        FOC_ProfAcc(DWT->CYCCNT - at0,
+        FOC_ProfAcc(BSP_Cycle_Now() - at0,
                     &s_ang_cyc_sum, &s_ang_cyc_max, &s_ang_cyc_cnt);
     }
 
@@ -2495,7 +2469,7 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
 #if (POS_LAW_DIV > 1U)
     {
         if (++s_law_div < (uint8_t)POS_LAW_DIV) {
-            FOC_ProfAcc(DWT->CYCCNT - s_pre_t0,
+            FOC_ProfAcc(BSP_Cycle_Now() - s_pre_t0,
                         &s_pre_cyc_sum, &s_pre_cyc_max, &s_pre_cyc_cnt);
             FOC_UpdateCurrent(foc);      /* 本拍: 只更新角度 + 电流环 */
             return;
@@ -2504,7 +2478,7 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
         dt_s *= (float)POS_LAW_DIV;      /* 外层律的真实步长 = N 拍 */
     }
 #endif
-    s_law_t0 = DWT->CYCCNT;              /* ★ 位置律开始计时(与 DIV 无关) */
+    s_law_t0 = BSP_Cycle_Now();              /* ★ 位置律开始计时(与 DIV 无关) */
     FOC_ProfAcc(s_law_t0 - s_pre_t0,
                 &s_pre_cyc_sum, &s_pre_cyc_max, &s_pre_cyc_cnt);
 
@@ -3490,7 +3464,7 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
 
     /* ★ 位置律计时结束(不含 FOC_UpdateCurrent) */
     {
-        uint32_t cyc = DWT->CYCCNT - s_law_t0;
+        uint32_t cyc = BSP_Cycle_Now() - s_law_t0;
         s_law_cyc_sum += cyc;
         s_law_cyc_cnt++;
         if (cyc > s_law_cyc_max) { s_law_cyc_max = cyc; }
@@ -3630,7 +3604,7 @@ void FOC_Control_StartManualTest(FOC_Control_t *foc)
     foc->flags.fault   = 0;
     foc->fault_code    = 0;
     foc->flags.enabled = 1;
-    foc->state         = FOC_STATE_OPENLOOP;
+    FOC_Control_SetState(foc, FOC_STATE_OPENLOOP);   /* ★ P1: 统一走 SetState */
 
     CurrentLoop_ResetInteg(&foc->current_loop);
     s_oc_cnt = 0;
@@ -3659,7 +3633,7 @@ void FOC_Control_ManualAdjust(FOC_Control_t *foc, float dv, float dhz)
        早被关掉 → DMM 量到 0V 却不明所以. 现在每次调节都重新进入 OPENLOOP. */
     foc->flags.fault = 0;
     foc->fault_code  = 0;
-    foc->state       = FOC_STATE_OPENLOOP;
+    FOC_Control_SetState(foc, FOC_STATE_OPENLOOP);   /* ★ P1: 统一走 SetState */
     s_oc_cnt = 0;
 
     foc->ol_man_hz += dhz;
@@ -3710,7 +3684,7 @@ static void FOC_DoOpenLoop(FOC_Control_t *foc, float dt_s)
     (void)dt_s;
 
     if (!foc->ol_active) {
-        foc->state = FOC_STATE_IDLE;
+        FOC_Control_SetState(foc, FOC_STATE_IDLE);   /* ★ P1: 统一走 SetState */
         return;
     }
 
@@ -3918,7 +3892,7 @@ void FOC_Control_StartOpenLoopTest(FOC_Control_t *foc, float hz,
     foc->flags.fault   = 0;
     foc->fault_code    = 0;
     foc->flags.enabled = 1;
-    foc->state         = FOC_STATE_OPENLOOP;
+    FOC_Control_SetState(foc, FOC_STATE_OPENLOOP);   /* ★ P1: 统一走 SetState */
 
     CurrentLoop_ResetInteg(&foc->current_loop);
     SpeedLoop_ResetInteg(&foc->speed_loop);
@@ -3945,7 +3919,7 @@ void FOC_Control_StopOpenLoopTest(FOC_Control_t *foc, const char *reason)
     foc->torque_dir = foc->ol_saved_torque;
     PWM_Output_Disable(foc->config.motor_id);
     s_pwm_on = 0;
-    foc->state = FOC_STATE_IDLE;
+    FOC_Control_SetState(foc, FOC_STATE_IDLE);   /* ★ P1: 统一走 SetState */
 
     /* 一条总结: 转了多少电角度 / 峰值电流 / 母线电压范围 / 段0 测得的电阻 /
        霍尔跳变次数. hall_edges>0 就是转子真的转过(每电周期 6 次跳变). */
@@ -4086,7 +4060,7 @@ static void FOC_UpdateCurrent(FOC_Control_t *foc)
     uint8_t mi = foc->config.motor_id;
     float ialpha, ibeta, id, iq;
     float valpha, vbeta;
-    uint32_t pt0 = DWT->CYCCNT;   /* ★ 拆分计时的 CUR 段起点 */
+    uint32_t pt0 = BSP_Cycle_Now();   /* ★ 拆分计时的 CUR 段起点 */
 
     /* ★★ 已关断 ⇒ 只做"要不要重新打开"的滞环判定, 电流环整段跳过。
        实测: 到位保持时(po=1) CUR 从 8.34us 降到 ~0.3us,
@@ -4094,7 +4068,7 @@ static void FOC_UpdateCurrent(FOC_Control_t *foc)
     if (s_pwm_idle_off != 0U) {
         (void)FOC_PwmIdleEval(foc);
         if (s_pwm_idle_off != 0U) {
-            FOC_ProfAcc(DWT->CYCCNT - pt0,
+            FOC_ProfAcc(BSP_Cycle_Now() - pt0,
                         &s_cur_cyc_sum, &s_cur_cyc_max, &s_cur_cyc_cnt);
             return;
         }
@@ -4137,7 +4111,7 @@ static void FOC_UpdateCurrent(FOC_Control_t *foc)
 
     /* ---- ★ 2026-10-24 到位静音判定(见 PWM_IDLE_OFF_* / FOC_PwmIdleEval) ---- */
     if (FOC_PwmIdleEval(foc) != 0U) {
-        FOC_ProfAcc(DWT->CYCCNT - pt0,
+        FOC_ProfAcc(BSP_Cycle_Now() - pt0,
                     &s_cur_cyc_sum, &s_cur_cyc_max, &s_cur_cyc_cnt);
         return;                 /* 关断中: 不再下发占空比, 也不置 s_pwm_on */
     }
@@ -4146,26 +4120,117 @@ static void FOC_UpdateCurrent(FOC_Control_t *foc)
     if (!s_pwm_on) s_pwm_on_tick = foc->tick;   /* 记录开通时刻, 用于过流消隐 */
     s_pwm_on = 1;   /* 三相输出已使能, 之后的采样才有效, 可做过流判断 */
 
-    FOC_ProfAcc(DWT->CYCCNT - pt0,
+    FOC_ProfAcc(BSP_Cycle_Now() - pt0,
                 &s_cur_cyc_sum, &s_cur_cyc_max, &s_cur_cyc_cnt);
 }
 
-/* ---- 状态机: 切状态(会先干净地停掉正在跑的开环自检) ---- */
-void FOC_Control_SetState(FOC_Control_t *foc, FOC_State_t state)
+/* ==========================================================================
+ * ★★★ 2026-12-06 (架构评审 P1) 状态进入动作
+ * --------------------------------------------------------------------------
+ *  以前"切状态"有两种写法:
+ *    · FOC_Control_SetState() —— 只做 IDLE 关 PWM + 收尾开环测试;
+ *    · 另有 10 处 **直接** `foc->state = ...`, 并且在赋值旁边各自内联了
+ *      进入动作(STARTUP 起计时、POSITION_LOOP 清零观测器/锚定目标…)。
+ *  ⇒ 想加"非法转移保护"或"状态切换日志"要改 10 个地方, 而且漏一处就是
+ *    某条路径进状态时没做初始化(实测踩过的坑: 没清积分 ⇒ 一进位置环就冲)。
+ *
+ *  现在: **所有**状态写入都经过 FOC_Control_SetState(), 进入动作集中在这里。
+ *  这台电机要进某状态该做什么, 只在这个 switch 里找就够。
+ * ========================================================================== */
+static void FOC_State_OnEnter(FOC_Control_t *foc, FOC_State_t state)
 {
     uint8_t mi = foc->config.motor_id;
-    if (foc->flags.fault) return;
+
+    switch (state) {
+    case FOC_STATE_IDLE:
+        /* 三相不驱动。过流判定也要求 s_pwm_on, 所以这里必须清掉。 */
+        PWM_Output_Disable(foc->config.motor_id);
+        s_pwm_on = 0;
+        break;
+
+    case FOC_STATE_ALIGN:
+        /* 让 FOC_DoAlign 重新开始计时(它把 align_tick==0 当作"首拍")。
+           ★ 以前只有 AutoStartIfIdle / 'r' 会清它, 手动盘轴验证退出时不清
+             ⇒ 进 ALIGN 的第一拍就按"已过 1500ms"直接跳到 STARTUP。 */
+        foc->align_tick    = 0;
+        foc->align_done    = 0;
+        foc->flags.aligned = 0;
+        break;
+
+    case FOC_STATE_STARTUP:
+        foc->startup_tick        = foc->tick;
+        foc->current_loop.id_ref = 0.0f;
+        foc->current_loop.iq_ref = foc->config.startup_current;
+        LOGD("[STARTUP] I-F startup, target=%dmHz\n",
+             (int)(foc->config.startup_hz * 1000.0f));
+        break;
+
+    case FOC_STATE_POSITION_LOOP:
+        /* I-F → 闭环的交接: 以交接点为机械零点。
+           ① 先让观测器按当前扇区产出一拍 theta(把相位展开器对齐到扇区角),
+              否则 I-F 期间被开环直接改写的 theta 会在交接后第一次展开时被
+              当成一次大跳变;
+           ② 再清零连续电角度(绝对值算法 ⇒ 搬参考点);
+           ③ 多边沿测速历史一起清掉(I-F 期间没更新, 旧差值是垃圾);
+           ④ 模型速度清零: I-F 结束时的"速度"是开环给的, 交接到闭环后转子
+              靠摩擦减速, 而模型会带旧速度继续指数衰减地"爬"(实测爬 9.4°),
+              位置读数过量 ⇒ 位置环去反推一个已经停住的转子。 */
+        foc->current_loop.id_ref = 0.0f;
+        foc->current_loop.iq_ref = 0.0f;
+        CurrentLoop_ResetInteg(&foc->current_loop);
+        SpeedLoop_ResetInteg(&foc->speed_loop);
+        (void)AngleObserver_GetTheta(&foc->angle, &foc->hall, foc->tick,
+                                     foc->config.pwm_freq, FOC_TICKS_PER_S,
+                                     1.0f, 1, NULL);
+        AngleObserver_ZeroPos(&foc->angle);
+        {
+            int i;
+            for (i = 0; i < 4; i++) {
+                foc->angle.edge_hist_tick[i] = 0U;
+                foc->angle.edge_hist_acc[i]  = 0.0f;
+            }
+        }
+        foc->angle.edge_hist_idx = 0U;
+        foc->angle.omega         = 0.0f;
+        foc->angle.omega_filt    = 0.0f;
+        foc->angle.alpha_filt    = 0.0f;
+        /* 只要用户在这轮里设过目标就保留它(否则 ALIGN/STARTUP 期间按的数字键
+           会被静默丢掉 —— 实测"按 r 后马上按 1 电机没反应"就是这个)。 */
+        if (!foc->pos_target_user_set) {
+            foc->pos_target_deg_cmd =
+                AngleObserver_GetMechDeg(&foc->angle, foc->config.pole_pairs);
+        }
+        break;
+
+    case FOC_STATE_FAULT:
+        PWM_Output_Disable(foc->config.motor_id);
+        s_pwm_on = 0;
+        break;
+
+    default:
+        /* BRAKE / CURRENT_LOOP / SPEED_LOOP / OPENLOOP: 各执行体自己管 */
+        break;
+    }
+}
+
+/* ---- 状态机: 切状态(唯一的写入点) ----
+   顺序: ① 故障守卫 ② 收尾正在跑的开环自检 ③ 改状态 ④ 进入动作 */
+void FOC_Control_SetState(FOC_Control_t *foc, FOC_State_t state)
+{
+    /* 故障锁存: 只有"进 FAULT"能穿过(SetFault 会先置 flags 再进来)。
+       要退出 FAULT 必须先清 flags.fault(按 'r' 或上层重发标定流程)。 */
+    if (foc->flags.fault && (state != FOC_STATE_FAULT)) { return; }
+
     /* 开环测试(手动/自动 V-f/烟测)进行中要切到别的状态 → 先干净地停掉测试
-       (恢复 torque_dir). 注意: **不能在这里 return**, 否则状态停在 IDLE,
+       (恢复 torque_dir)。注意: **不能在这里 return**, 否则状态停在 IDLE,
        调用方(如按 'r' 要进 ALIGN)看起来就像"按了没反应", 得按两次才生效。 */
     if (foc->ol_active && state != FOC_STATE_OPENLOOP) {
         FOC_Control_StopOpenLoopTest(foc, "state change");
     }
+    if (foc->state == state) { return; }   /* 同状态不重跑进入动作 */
+
     foc->state = state;
-    if (state == FOC_STATE_IDLE) {
-        PWM_Output_Disable(foc->config.motor_id);
-        s_pwm_on = 0;
-    }
+    FOC_State_OnEnter(foc, state);
 }
 
 void FOC_Control_SetPosTarget(FOC_Control_t *foc, float target_deg)
@@ -4468,10 +4533,9 @@ void FOC_Control_SetFault(FOC_Control_t *foc, uint32_t code)
 {
     uint8_t mi = foc->config.motor_id;
     foc->fault_code = code;
-    foc->flags.fault = 1;
-    foc->state = FOC_STATE_FAULT;
-    PWM_Output_Disable(foc->config.motor_id);
-    s_pwm_on = 0;
+    foc->flags.fault = 1;                 /* 先置标志, SetState 的故障守卫才会放行进 FAULT */
+    FOC_Control_SetState(foc, FOC_STATE_FAULT);   /* ★ P1: 统一走 SetState(关 PWM 在进入动作里) */
+    (void)mi;
     s_oc_cnt = 0;
     /* 故障码 + 跳闸瞬间三相电流 + 母线电压:
        0x0001=过流, 0x0002=启动超时(霍尔没同步).
@@ -4494,27 +4558,356 @@ uint8_t FOC_Control_IsFault(const FOC_Control_t *foc)
 }
 
 /* ==========================================================================
- * ★★★ 2026-10-24 应用层接口实现(声明/说明见 foc_app.h)
+ * ★★★ 2026-12-06 (架构评审 P3) 应用层门面实现(声明/说明见 foc_app.h)
  * --------------------------------------------------------------------------
- * 三层结构, 上层只需要最上面那三个:
- *   ① FOC_App_SetTuning()  设「力矩档 + 速度档」
- *   ② FOC_App_MoveTo()     发一条移动命令
- *   ③ FOC_App_GetHw()      读硬件链路实测参数(运放增益/量程/分辨率)
+ *  ★ 关键结构变化: **电机实例归 foc 层所有**(s_inst[])。
+ *    以前 app.c 自己定义 `static FOC_Control_t g_foc_inst[2]` 并把指针传进来,
+ *    于是应用层天然可以(也的确一直在)直接读 state/flags/current_loop/angle/
+ *    ol_* 等 ~40 个内部字段 —— 控制层任何结构改动都会连锁改日志。
+ *    现在 app 只按电机索引调用 FOC_App_xxx, 拿不到 FOC_Control_t 指针。
+ *
+ *  三个层次(从上到下):
+ *    ① 调参档  FOC_App_SetTuning / SetTorque / SetSpeed      (两台共用)
+ *    ② 动作    FOC_App_<Verb>(mot, ...)                      (按电机索引)
+ *    ③ 快照    FOC_App_GetSnap(mot, &snap)                   (日志唯一入口)
  * ========================================================================== */
-static FOC_Control_t *s_app_foc = 0;
+static FOC_Control_t s_inst[CFG_MOTOR_NUM];
+static uint8_t       s_inst_ok[CFG_MOTOR_NUM];
 
-void FOC_App_Init(FOC_Control_t *foc)
+/* 取实例指针(未装配 / 索引越界一律返回 0, 调用方必须判空) */
+static FOC_Control_t *FOC_App_Inst(uint8_t mot)
 {
-    s_app_foc = foc;
+    if (mot >= (uint8_t)CFG_MOTOR_NUM) { return 0; }
+    if (!s_inst_ok[mot])               { return 0; }
+    return &s_inst[mot];
+}
 
+void FOC_App_Attach(uint8_t mot, const FOC_Config_t *cfg)
+{
+    if ((mot >= (uint8_t)CFG_MOTOR_NUM) || (cfg == 0)) { return; }
+    FOC_Control_Init(&s_inst[mot], cfg);
+    s_inst_ok[mot] = 1U;
+}
+
+void FOC_App_Init(void)
+{
     /* 回到默认档 —— 与改动前完全一致的数值 */
     FOC_App_SetIqCap(FOC_APP_TORQUE_DEF_A);
     FOC_App_SetSpeedInt(FOC_APP_SPEED_DEF_DEG_S);
 }
 
+void FOC_App_Run(uint8_t mot, float dt_s)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+
+    if (foc == 0) { return; }
+    g_sensor.Poll(foc);        /* 霍尔轮询/边沿检测(每拍一次, 有副作用) */
+    FOC_Control_Run(foc, dt_s);
+}
+
+void FOC_App_SetPhaseCurrents(uint8_t mot, float iu, float iv, float iw)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+
+    if (foc == 0) { return; }
+    foc->current.u = iu;
+    foc->current.v = iv;
+    foc->current.w = iw;
+}
+
+void FOC_App_SetBusVolts(uint8_t mot, float v)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+
+    if (foc == 0) { return; }
+    foc->current.vbus = v;
+}
+
+FOC_State_t FOC_App_GetState(uint8_t mot)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    return (foc != 0) ? foc->state : FOC_STATE_IDLE;
+}
+
+uint32_t FOC_App_GetFaultCode(uint8_t mot)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    return (foc != 0) ? foc->fault_code : 0U;
+}
+
+const FOC_Config_t *FOC_App_GetConfig(uint8_t mot)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    return (foc != 0) ? &foc->config : 0;
+}
+
+const char *FOC_App_GetSensorName(void)
+{
+    return g_sensor.name;
+}
+
+uint8_t FOC_App_IsOpenLoopActive(uint8_t mot)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    return (foc != 0) ? foc->ol_active : 0U;
+}
+
+void FOC_App_SetEnabled(uint8_t mot, uint8_t en)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    foc->flags.enabled = en ? 1U : 0U;
+}
+
+void FOC_App_SetState(uint8_t mot, FOC_State_t st)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    FOC_Control_SetState(foc, st);
+}
+
+void FOC_App_ClearFault(uint8_t mot, uint8_t enabled)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    foc->flags.fault   = 0U;
+    foc->fault_code    = 0U;
+    foc->flags.enabled = enabled ? 1U : 0U;
+}
+
+/* 强制作到 IDLE(三相关断)。手动盘轴验证/维修场景用 —— 绝不能顺手进 ALIGN,
+   因为带故障的半桥会被一直驱动着烧掉。 */
+void FOC_App_ForceIdle(uint8_t mot)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    foc->flags.fault   = 0U;
+    foc->fault_code    = 0U;
+    foc->flags.enabled = 0U;
+    FOC_Control_SetState(foc, FOC_STATE_IDLE);   /* IDLE 分支里会 PWM_Output_Disable */
+}
+
+/* 清故障 + 重新 ALIGN(按键 'r' / 自动启动共用)。
+   reset_target=1 ⇒ 目标清零(原地重新对齐并保持); 0 ⇒ 保留用户刚设的目标。 */
+void FOC_App_ClearFaultAndAlign(uint8_t mot, uint8_t reset_target)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    foc->flags.fault   = 0U;
+    foc->fault_code    = 0U;
+    foc->flags.enabled = 1U;
+    foc->align_tick    = 0U;       /* 让 DoAlign 重新计时 */
+    foc->startup_tick  = 0U;
+    if (reset_target != 0U) {
+        foc->pos_target_user_set = 0U;
+    }
+    FOC_Control_SetState(foc, FOC_STATE_ALIGN);
+}
+
+void FOC_App_SetPosTarget(uint8_t mot, float target_deg)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    FOC_Control_SetPosTarget(foc, target_deg);
+}
+
+void FOC_App_SetTimedTarget(uint8_t mot, float target_deg, float dur_s)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    FOC_Control_SetTimedTarget(foc, target_deg, dur_s);
+}
+
+void FOC_App_FlipTorqueDir(uint8_t mot)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    foc->torque_dir = (int8_t)(-foc->torque_dir);
+}
+
+/* 现场翻转霍尔相序(按键 'D'): 观测器与配置必须同时改, 否则下次 ALIGN 又用回旧值 */
+void FOC_App_FlipHallDir(uint8_t mot)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    foc->angle.hall_dir_rev  = foc->angle.hall_dir_rev ? 0U : 1U;
+    foc->config.hall_dir_rev = foc->angle.hall_dir_rev;
+}
+
+void FOC_App_StartOpenLoopTest(uint8_t mot, float hz, float amp_a, uint32_t dur_ms)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    FOC_Control_StartOpenLoopTest(foc, hz, amp_a, dur_ms);
+}
+
+void FOC_App_StopOpenLoopTest(uint8_t mot, const char *reason)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    FOC_Control_StopOpenLoopTest(foc, reason);
+}
+
+void FOC_App_FlipOpenLoopDir(uint8_t mot)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    FOC_Control_FlipOpenLoopDir(foc);
+}
+
+void FOC_App_StartPwmSmokeTest(uint8_t mot)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    FOC_Control_StartPwmSmokeTest(foc);
+}
+
+void FOC_App_StartManualTest(uint8_t mot)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    FOC_Control_StartManualTest(foc);
+}
+
+void FOC_App_ManualAdjust(uint8_t mot, float dv, float dhz)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    FOC_Control_ManualAdjust(foc, dv, dhz);
+}
+
+void FOC_App_SetTorqueProbe(uint8_t mot, float iq_a, uint32_t dur_ms)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    if (foc == 0) { return; }
+    FOC_Control_SetTorqueProbe(foc, iq_a, dur_ms);
+}
+
+void FOC_App_SetPwmIdleOff(uint8_t mot, uint8_t en)
+{
+    FOC_Control_SetPwmIdleOff(mot, en);
+}
+
+uint8_t FOC_App_GetPwmIdleOff(uint8_t mot)
+{
+    return FOC_Control_GetPwmIdleOff(mot);
+}
+
+uint8_t FOC_App_GetPwmIdleOffActive(uint8_t mot)
+{
+    return FOC_Control_GetPwmIdleOffActive(mot);
+}
+
+void FOC_App_TakeSplitProf(uint8_t mot, FOC_AppSplitProf_t *out)
+{
+    FOC_SplitProf_t sp;
+
+    if (out == 0) { return; }
+    FOC_Control_TakeSplitProf(mot, &sp);
+    out->pre_avg = sp.pre_avg; out->pre_max = sp.pre_max; out->pre_n = sp.pre_n;
+    out->ang_avg = sp.ang_avg; out->ang_max = sp.ang_max; out->ang_n = sp.ang_n;
+    out->law_avg = sp.law_avg; out->law_max = sp.law_max; out->law_n = sp.law_n;
+    out->cur_avg = sp.cur_avg; out->cur_max = sp.cur_max; out->cur_n = sp.cur_n;
+}
+
+uint8_t FOC_App_TakePwmEvent(uint8_t mot, int32_t *pos_mdeg, int32_t *err_mdeg)
+{
+    return FOC_Control_TakePwmEvent(mot, pos_mdeg, err_mdeg);
+}
+
+/* 运行状态快照 —— 日志/诊断的唯一入口(见 foc_app.h 的 FOC_AppSnap_t) */
+void FOC_App_GetSnap(uint8_t mot, FOC_AppSnap_t *out)
+{
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+    uint8_t mi;
+    float td_verr, td_ff, td_trim, td_vobs;
+
+    if (out == 0) { return; }
+    memset(out, 0, sizeof(*out));
+    if (foc == 0) { return; }
+    mi = foc->config.motor_id;
+    if (mi >= (uint8_t)CFG_MOTOR_NUM) { mi = 0U; }   /* 防御: 未装配的实例 */
+
+    /* 状态机 */
+    out->state         = (uint8_t)foc->state;
+    out->fault         = foc->flags.fault;
+    out->fault_code    = foc->fault_code;
+    out->tick          = foc->tick;
+    out->torque_dir    = foc->torque_dir;
+    out->hall_dir_rev  = foc->angle.hall_dir_rev;
+
+    /* 位置 / 角度 */
+    out->mech_deg        = g_sensor.GetMechDeg(foc);
+    out->elec_theta_deg  = foc->angle.theta * 57.29577951f;
+    out->adv_deg         = foc->angle.adv * 57.29577951f;
+    out->target_deg      = foc->pos_target_deg_cmd;
+    out->pos_err_deg     = foc->position_loop.pos_err_deg;
+    out->arrive_tol_deg  = foc->position_loop.arrive_tol_deg;
+    out->arrived         = foc->position_loop.arrived;
+    out->synced          = foc->angle.synced;
+    out->hall_state      = foc->hall.state;
+    out->hall_edge_tick  = foc->hall.edge_tick;
+    out->sector          = g_sensor.GetSector(foc);
+    out->erpm            = g_sensor.GetErpm(foc);
+
+    /* 电流 / 电压 / 占空比 */
+    out->iu          = foc->current.u;
+    out->iv          = foc->current.v;
+    out->iw          = foc->current.w;
+    out->vbus        = foc->current.vbus;
+    out->id          = foc->current_loop.id;
+    out->iq          = foc->current_loop.iq;
+    out->iq_ref_applied = foc->current_loop.iq_ref * (float)foc->torque_dir;
+    out->vd          = foc->current_loop.vd;
+    out->vq          = foc->current_loop.vq;
+    out->du          = PWM_Output_GetDu(&foc->pwm);
+    out->dv          = PWM_Output_GetDv(&foc->pwm);
+    out->dw          = PWM_Output_GetDw(&foc->pwm);
+
+    /* 速度环 */
+    out->spd_ref_erpm = foc->speed_loop.ref_erpm;
+    out->spd_erpm     = foc->speed_loop.erpm_now;
+
+    /* 位置环诊断 */
+    out->pos_integ_a = s_priv[mi].pos_integ;
+    out->pos_erpm    = s_priv[mi].pos_erpm_filt;
+    out->velpos_erpm = s_priv[mi].pos_vpos_raw;
+    out->velwin_erpm = s_priv[mi].pos_v_sect;
+    out->move        = s_priv[mi].pos_move;
+    out->jump_cnt    = s_priv[mi].pos_jump_cnt;
+    out->hold        = s_priv[mi].pos_hold;
+    out->give        = s_priv[mi].pos_hop_give;
+    out->block       = s_priv[mi].pos_blocked_hard;
+    out->settle      = s_priv[mi].pos_settling;
+    out->hop_cnt     = (uint16_t)s_priv[mi].pos_hop_cnt;
+    out->timed_phase = s_priv[mi].tm_active ? s_priv[mi].tm_phase : 0U;
+
+    /* 定时轨迹诊断 */
+    FOC_Control_GetTrajDiag(mot, &td_verr, &td_ff, &td_trim, &td_vobs);
+    out->td_verr = td_verr;
+    out->td_ff   = td_ff;
+    out->td_trim = td_trim;
+    out->td_vobs = td_vobs;
+
+    /* 到位静音 */
+    out->pwm_idle_off = s_priv[mi].pwm_idle_off;
+
+    /* 开环测试 / 手动开环 */
+    out->ol_active   = foc->ol_active;
+    out->ol_manual   = foc->ol_manual;
+    out->ol_man_v    = foc->ol_man_v;
+    out->ol_man_hz   = foc->ol_man_hz;
+    out->ol_dir      = foc->ol_dir;
+    out->ol_theta_deg = foc->ol_theta * 57.29577951f;
+    out->ol_i_meas   = foc->ol_i_meas;
+    out->ol_v_amp    = foc->ol_v_amp;
+    out->ol_tick     = foc->ol_tick;
+    out->ol_phase    = foc->ol_phase;
+}
+
 uint8_t FOC_App_SetTuning(const FOC_AppTuning_t *cfg)
 {
-    if ((cfg == 0) || (s_app_foc == 0)) { return 0U; }
+    if (cfg == 0) { return 0U; }
 
     if (cfg->torque_a > 0.0f)    { FOC_App_SetIqCap((float)cfg->torque_a); }
     if (cfg->speed_deg_s > 0.0f) { FOC_App_SetSpeedInt((float)cfg->speed_deg_s); }
@@ -4539,32 +4932,39 @@ float FOC_App_GetIqLimitDamp(void)  { return s_tm_damp_cap; }
 float FOC_App_GetIqLimitKick(void)  { return s_kick_cap; }
 
 /* ★ 2026-10-25 上层轮询用的只读查询 */
-float FOC_App_GetPos(void)
+float FOC_App_GetPos(uint8_t mot)
 {
-    if (s_app_foc == 0) { return 0.0f; }
-    return AngleObserver_GetMechDeg(&s_app_foc->angle, s_app_foc->config.pole_pairs);
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+
+    if (foc == 0) { return 0.0f; }
+    return g_sensor.GetMechDeg(foc);
 }
 
-uint8_t FOC_App_Arrived(void)
+uint8_t FOC_App_Arrived(uint8_t mot)
 {
-    if (s_app_foc == 0) { return 0U; }
-    return (s_app_foc->position_loop.arrived != 0U) ? 1U : 0U;
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+
+    if (foc == 0) { return 0U; }
+    return (foc->position_loop.arrived != 0U) ? 1U : 0U;
 }
 
-uint8_t FOC_App_IsFault(void)
+uint8_t FOC_App_IsFault(uint8_t mot)
 {
-    if (s_app_foc == 0) { return 0U; }
-    return FOC_Control_IsFault(s_app_foc);
+    FOC_Control_t *foc = FOC_App_Inst(mot);
+
+    if (foc == 0) { return 0U; }
+    return FOC_Control_IsFault(foc);
 }
 
 /* 取走上一段定时轨迹的客观指标(主循环调, 读即清)。
    返回 1 = 有新数据。单位: 0.001° / 0.001A */
-uint8_t FOC_App_TakeMoveStats(uint8_t motor, int32_t *max_tv_mdeg, int32_t *max_iq_ma,
+uint8_t FOC_App_TakeMoveStats(uint8_t mot, int32_t *max_tv_mdeg, int32_t *max_iq_ma,
                               int32_t *band_ma, int32_t *drive_ma)
 {
-    uint8_t mi = motor;
+    uint8_t mi = mot;
     uint8_t ev;
 
+    if (mi >= (uint8_t)CFG_MOTOR_NUM) { return 0U; }
     __disable_irq();
     ev = s_tm_done_evt;
     s_tm_done_evt = 0U;
@@ -4598,12 +4998,13 @@ float FOC_App_EstimateTime(float dist_deg, float speed_deg_s)
     return T;
 }
 
-uint8_t FOC_App_MoveTo(float target_deg, float speed_deg_s, float dur_s)
+uint8_t FOC_App_MoveTo(uint8_t mot, float target_deg, float speed_deg_s, float dur_s)
 {
+    FOC_Control_t *foc = FOC_App_Inst(mot);
     float vmax_saved, acc_saved;
     float pos0, D, T;
 
-    if (s_app_foc == 0) { return 0U; }
+    if (foc == 0) { return 0U; }
     if (!((target_deg > -100000.0f) && (target_deg < 100000.0f))) { return 0U; }
 
     vmax_saved = s_vmax_deg_s;
@@ -4614,50 +5015,48 @@ uint8_t FOC_App_MoveTo(float target_deg, float speed_deg_s, float dur_s)
 
     if (dur_s > 0.0f) {
         /* 给了时长 ⇒ 时长优先(与原 `t<deg> d<sec>` 语义一致) */
-        FOC_Control_SetTimedTarget(s_app_foc, target_deg, dur_s);
+        FOC_Control_SetTimedTarget(foc, target_deg, dur_s);
     } else {
-        pos0 = AngleObserver_GetMechDeg(&s_app_foc->angle,
-                                        s_app_foc->config.pole_pairs);
+        pos0 = g_sensor.GetMechDeg(foc);
         D = fabsf(target_deg - pos0);
         T = FOC_App_EstimateTime(D, 0.0f);          /* 用当前速度档 */
         if (T <= 0.0f) {
             /* 读数上已经在目标上 ⇒ 仍然设目标(交给普通律去微调/保持),
                但返回 0 让上层知道"没有启动一段轨迹"。 */
-            FOC_Control_SetPosTarget(s_app_foc, target_deg);
+            FOC_Control_SetPosTarget(foc, target_deg);
             s_vmax_deg_s    = vmax_saved;
             s_accmax_deg_s2 = acc_saved;
             return 0U;
         }
-        FOC_Control_SetTimedTarget(s_app_foc, target_deg, T);
+        FOC_Control_SetTimedTarget(foc, target_deg, T);
     }
 
     s_vmax_deg_s    = vmax_saved;                    /* 恢复速度档 */
     s_accmax_deg_s2 = acc_saved;
 
     /* 一键启动: 不在闭环里就自动走一次 ALIGN(与 app 层 AutoStartIfIdle 一致) */
-    if ((s_app_foc->state == FOC_STATE_IDLE) ||
-        (s_app_foc->state == FOC_STATE_FAULT)) {
-        s_app_foc->flags.fault   = 0U;
-        s_app_foc->fault_code    = 0U;
-        s_app_foc->flags.enabled = 1U;
-        s_app_foc->align_tick    = 0U;
-        s_app_foc->startup_tick  = 0U;
-        FOC_Control_SetState(s_app_foc, FOC_STATE_ALIGN);
+    if ((foc->state == FOC_STATE_IDLE) || (foc->state == FOC_STATE_FAULT)) {
+        foc->flags.fault   = 0U;
+        foc->fault_code    = 0U;
+        foc->flags.enabled = 1U;
+        foc->align_tick    = 0U;
+        foc->startup_tick  = 0U;
+        FOC_Control_SetState(foc, FOC_STATE_ALIGN);
     }
     return 1U;
 }
 
-void FOC_App_GetHw(uint16_t zero_counts, FOC_AppHw_t *out)
+void FOC_App_GetHw(uint8_t mot, uint16_t zero_counts, FOC_AppHw_t *out)
 {
+    FOC_Control_t *foc = FOC_App_Inst(mot);
     float shunt, gain, vref, res, v_per_a, v_zero;
 
-    if (out == 0) { return; }
-    if (s_app_foc == 0) { return; }
+    if ((out == 0) || (foc == 0)) { return; }
 
-    shunt = s_app_foc->config.shunt_r;
-    gain  = s_app_foc->config.op_gain;
-    vref  = s_app_foc->config.vref;
-    res   = (float)s_app_foc->config.adc_resolution;
+    shunt = foc->config.shunt_r;
+    gain  = foc->config.op_gain;
+    vref  = foc->config.vref;
+    res   = (float)foc->config.adc_resolution;
 
     v_per_a = shunt * gain;              /* V/A */
     if (v_per_a < 1.0e-6f) { v_per_a = 1.0e-6f; }

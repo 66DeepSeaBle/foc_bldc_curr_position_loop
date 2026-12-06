@@ -460,6 +460,11 @@
           <GroupName>foc</GroupName>
           <Files>
             <File>
+              <FileName>motor_config.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>../Core/foc/motor_config.h</FilePath>
+            </File>
+            <File>
               <FileName>foc_control.c</FileName>
               <FileType>1</FileType>
               <FilePath>../Core/foc/foc_control.c</FilePath>

@@ -14,7 +14,6 @@
   ******************************************************************************
   */
 #include "bsp.h"
-#include "app.h"          /* 只为两个 ISR 钩子: App_OnCurrentSample / App_OnWaveTick */
 #include "main.h"
 #include "adc.h"
 #include "opamp.h"
@@ -157,7 +156,13 @@ void BSP_Prof_Init(void)
 
     s_pf_isr_sum = 0U; s_pf_isr_max = 0U; s_pf_isr_cnt = 0U;
     s_pf_wav_sum = 0U; s_pf_wav_max = 0U; s_pf_wav_cnt = 0U;
-    s_pf_win_start = DWT->CYCCNT;
+    s_pf_win_start = BSP_Cycle_Now();
+}
+
+/* 控制层的分段计时入口。所有 DWT 访问都收敛在 bsp 里(见 bsp.h 的说明)。 */
+uint32_t BSP_Cycle_Now(void)
+{
+    return DWT->CYCCNT;
 }
 
 void BSP_Prof_RecordIsr(uint32_t cyc)
@@ -184,8 +189,8 @@ void BSP_Prof_Take(BSP_Prof_t *out)
     out->wav_cycles = s_pf_wav_sum;  s_pf_wav_sum = 0U;
     out->wav_max    = s_pf_wav_max;  s_pf_wav_max = 0U;
     out->wav_count  = s_pf_wav_cnt;  s_pf_wav_cnt = 0U;
-    out->win_cycles = DWT->CYCCNT - s_pf_win_start;
-    s_pf_win_start  = DWT->CYCCNT;
+    out->win_cycles = BSP_Cycle_Now() - s_pf_win_start;
+    s_pf_win_start  = BSP_Cycle_Now();
     __enable_irq();
 }
 
@@ -662,7 +667,23 @@ int fputc(int ch, FILE *f)
     return ch;
 }
 
-/* 波形节拍定时器(TIM6): 只启动“更新中断”, 具体发什么由 App_OnWaveTick 决定 */
+/* ==========================================================================
+ * 中断钩子登记(实现见 bsp.h / BSP_SetSampleHook 的说明)
+ * ========================================================================== */
+static BSP_SampleHook_t s_sample_hook = 0;
+static BSP_TickHook_t   s_wave_hook   = 0;
+
+void BSP_SetSampleHook(BSP_SampleHook_t fn)
+{
+    s_sample_hook = fn;
+}
+
+void BSP_SetWaveHook(BSP_TickHook_t fn)
+{
+    s_wave_hook = fn;
+}
+
+/* 波形节拍定时器(TIM6): 只启动“更新中断”, 具体发什么由注册的节拍钩子决定 */
 uint8_t BSP_WaveTimer_Start(void)
 {
     return (HAL_TIM_Base_Start_IT(&CFG_WAVE_TIM_HANDLE) == HAL_OK) ? 1U : 0U;
@@ -685,18 +706,18 @@ void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
         s_adc_raw[BSP_MOTOR_A].iv_raw =
             (uint16_t)HAL_ADCEx_InjectedGetValue(&CFG_ADC_A_HANDLE_V, ADC_INJECTED_RANK_1);
         {
-            uint32_t t0 = DWT->CYCCNT;
-            App_OnCurrentSample(BSP_MOTOR_A);   /* U1+V1 都到齐了 ⇒ 跑控制环 */
-            BSP_Prof_RecordIsr(DWT->CYCCNT - t0);
+            uint32_t t0 = BSP_Cycle_Now();
+            if (s_sample_hook != 0) { s_sample_hook(BSP_MOTOR_A); } /* U1+V1 都到齐了 ⇒ 跑控制环 */
+            BSP_Prof_RecordIsr(BSP_Cycle_Now() - t0);
         }
     } else if (hadc->Instance == CFG_ADC_B_HANDLE_W.Instance) {
         s_adc_raw[BSP_MOTOR_B].iv_raw = (uint16_t)CFG_ADC_B_HANDLE_V.Instance->JDR1;
         s_adc_raw[BSP_MOTOR_B].iw_raw =
             (uint16_t)HAL_ADCEx_InjectedGetValue(&CFG_ADC_B_HANDLE_W, ADC_INJECTED_RANK_2);
         {
-            uint32_t t0 = DWT->CYCCNT;
-            App_OnCurrentSample(BSP_MOTOR_B);   /* V2+W2 都到齐了 ⇒ 跑控制环 */
-            BSP_Prof_RecordIsr(DWT->CYCCNT - t0);
+            uint32_t t0 = BSP_Cycle_Now();
+            if (s_sample_hook != 0) { s_sample_hook(BSP_MOTOR_B); } /* V2+W2 都到齐了 ⇒ 跑控制环 */
+            BSP_Prof_RecordIsr(BSP_Cycle_Now() - t0);
         }
     }
 }
@@ -713,10 +734,10 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     if (htim->Instance == CFG_WAVE_TIM_HANDLE.Instance) {
         /* ★ 中断负载率: 包住 FireWater 组帧 + 启动 DMA */
-        {
-            uint32_t t0 = DWT->CYCCNT;
-            App_OnWaveTick();
-            BSP_Prof_RecordWave(DWT->CYCCNT - t0);
+        if (s_wave_hook != 0) {
+            uint32_t t0 = BSP_Cycle_Now();
+            s_wave_hook();
+            BSP_Prof_RecordWave(BSP_Cycle_Now() - t0);
         }
     }
 }
