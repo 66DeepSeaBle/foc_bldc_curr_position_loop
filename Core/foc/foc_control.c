@@ -1486,6 +1486,9 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
    阻尼增益取 0.002 A/(°/s) ⇒ 环路增益 20rad/s(3.2Hz), 配 30rad/s 的观测器
    带宽 ⇒ 相位滞后约 33°, 阻尼有效而不会自激。 */
 #define POS_TM_DAMP_A_PER_DEG_S 0.0020f   /* 阻尼增益(A/(°/s)) */
+/* ★ 2026-12-06 逼近段的两个收紧量(见 FOC_DoPositionLoop 里"别把转子推过齿槽") */
+#define POS_TM_FF_LAG_DEG       2.0f      /* 落后参考超过它才算"需要推"; 追平后前馈线性归零 */
+#define POS_TM_DAMP_TAIL_MULT   2.5f      /* 逼近段阻尼放大倍数(给刹车权限) */
 #define POS_TM_K_DEG_S2_PER_A   10000.0f  /* 实测 1A ≈ 10000°/s² */
 #define POS_TM_OBS_WO_RAD_S     30.0f     /* 速度观测器带宽(rad/s) ⇒ 滞后 ~33ms */
 #define POS_TM_OBS_VMAX_DEG_S   2000.0f   /* 观测速度限幅 */
@@ -1659,7 +1662,16 @@ static void FOC_Priv_Reset(uint8_t mi)
  *   就让 trim(0.030A/°) 自己去处理 —— 3.3° 时只有 0.1A, 敲不动齿槽,
  *   转子就安静地停在原地, 随后 |v| 降下来由"到位扇力"接手。
  * -------------------------------------------------------------------------- */
-#define POS_TM_TAIL_FF_DEG      8.0f
+#define POS_TM_TAIL_FF_DEG      6.0f
+/* ★ 2026-12-06: 8.0 → 6.0。
+   实测(10kHz 日志 `0` = 270°→0): 轨迹超时收工时残差正好落在 6.74°,
+   而 8° 门限让收尾前馈完全不动作 ⇒ 位置律又已进"到位死区"撤力
+   ⇒ 卡在 6.74°(`[POS] BLOCKED? ... no hall edge for 811ms`)。
+   为什么降到 6° 是安全的: 齿槽间距 15.47°, **一半是 7.7°** —— 转子离目标
+   <7.7° 时齿槽力矩本身就把转子往目标齿槽里拉, 这时补一颗静摩擦脉冲只会
+   帮它"咬回"目标齿; A2e 那次出问题是在 **3.3°** 处硬推(远超保持力矩)
+   才滑掉整个扇区的, 6~8° 不在那个区间。再叠加 POS_TM_TAIL_STALL_TICKS
+   的堵转门(转子真不动才打), 不会重现 A2e 的方波。 */
 /* ── 2026-10-25 回退记录：A2e 曾把下面的条件从 `t > Tm` 放宽成
    `(|verr| > 8°) && (|v_eff| < POS_TM_STICK_V_DEG_S=60)`，想让 creep 段用
    静摩擦 1.45A 去顶齿槽。**实测失败，已永久放弃**，原因：
@@ -2578,7 +2590,7 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
                 uint8_t quiet = ((foc->tick - foc->hall.edge_tick) >
                                  POS_TM_END_QUIET_TICKS) ? 1U : 0U;
                 uint8_t done  = (quiet && (fabsf(err) < POS_TM_DONE_DEG)) ? 1U : 0U;
-                if ((done != 0U) || (t > (Tm + 0.60f))) {
+                if ((done != 0U) || (t > (Tm + 1.20f))) {
                     s_tm_active = 0U;
                     s_tm_phase  = 0U;
                     /* ★ 2026-10-24: 只置事件, 由主循环打印(见 s_tm_done_evt 注释)。
@@ -2860,6 +2872,7 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
                              现在 ②③ 都强制用静摩擦 1.45A, ③ 用位置误差的方向。 */
                         float   v_ff = v_eff;
                         uint8_t hw   = 0U;
+                        float   damp_gain = POS_TM_DAMP_A_PER_DEG_S;
                         if ((t < (ta * 1.5f)) &&
                             (fabsf(pos_now_deg - s_tm_deg0) < POS_TM_START_DEG)) {
                             hw = 1U;                              /* ② 起步破黏 */
@@ -2891,6 +2904,31 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
                             if (vmag < POS_TM_FF_VMIN) s *= (vmag / POS_TM_FF_VMIN);
                             iq_f = s * fric;
                         }
+                        /* ★★★ 2026-12-06 逼近段"别把转子推过齿槽" ----------------
+                           实测(10kHz 日志, 两次到点都一样):
+                             t=12650 Pos=360.26 err=-0.26 Iqref=+0.47
+                                     vsp=143eRPM(≈214°/s) 规划只有 28°/s  ff=0.74
+                             t=12796 Pos=375.48 err=-15.48          ← 冲过一整个齿槽
+                             t=19768 Pos=270.78 err=-0.78 Iqref=+0.48 ff=0.77
+                             t=19879 Pos=285.48 err=-15.48          ← 同上
+                           成因①: 摩擦前馈只按**规划速度**给力, 转子已经追平/超过参考了
+                             它还在用 0.74A 往前推;
+                           成因②: 阻尼只有 0.002A/(°/s), 面对 +186°/s 的超速只能出
+                             -0.17A ⇒ 抵不过前馈, 净 +0.47A 继续推。
+                           修法(两处都是**连续函数**, 不做阈值切换 —— 遵循本文件
+                           A2e/cal18 的教训):
+                             ① 逼近段(减速结束之后)的前馈按"落后参考多少"线性缩放:
+                                追平(verr→0)时连续降到 0, 不再推着它冲过齿槽;
+                             ② 逼近段阻尼放大 POS_TM_DAMP_TAIL_MULT 倍, 给刹车足够权限。
+                           期望(按日志数值): Iqref 从 +0.47A 变成约 -0.5A,
+                           冲过齿槽的 15.48° 应降到 5° 上下。------------------------- */
+                        if (t > (ta + tc + td)) {
+                            float lag = verr / POS_TM_FF_LAG_DEG;
+                            if (lag < 0.0f) lag = 0.0f;
+                            if (lag > 1.0f) lag = 1.0f;
+                            iq_f *= lag;
+                            damp_gain *= POS_TM_DAMP_TAIL_MULT;
+                        }
                         /* ② 位置微调(弹簧): 有权限驱动也**有权限刹车** */
                         trim = POS_TM_P_TRIM_A_PER_DEG * verr;
                         if (trim >  POS_TM_P_TRIM_MAX_A) trim =  POS_TM_P_TRIM_MAX_A;
@@ -2907,7 +2945,7 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
                         }
 #endif
                         /* ③ 速度阻尼(用模型观测速度, 不用毛刺测速; 自带限幅) */
-                        damp = POS_TM_DAMP_A_PER_DEG_S * (v_eff - s_tm_vobs);
+                        damp = damp_gain * (v_eff - s_tm_vobs);
                         if (damp >  POS_TM_DAMP_MAX_A) damp =  POS_TM_DAMP_MAX_A;
                         if (damp < -POS_TM_DAMP_MAX_A) damp = -POS_TM_DAMP_MAX_A;
                         s_tm_iq = iq_f + POS_TM_A_PER_DEG_S2 * a_eff + trim + damp;
