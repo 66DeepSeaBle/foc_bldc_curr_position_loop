@@ -55,6 +55,27 @@ typedef struct {
     uint8_t calibrating;         /* 1 = 正在标定 */
 } FOC_Flags_t;
 
+/* ---- ★ 2026-12-06 (P1) 位置环子状态 ----
+   位置环里"这一拍该不该出力"原来是靠 s_pos_hold / s_pos_settling /
+   s_pos_frozen 三个布尔量在同一个 if 里 OR 起来临时判断的, 优先级藏在
+   else-if 的书写顺序里。现在把优先级显式化成这个枚举, 判断只有一处。
+
+   优先级(后面的覆盖前面的, 与历史行为完全一致):
+     APPROACH(普通律) → TRACK(定时轨迹) → ARRIVED(容差内且已不快)
+     → SETTLE(撤力: 到位死区 / 松手静默 / 读数冻结)
+
+   ⚠ 与它**正交**的两个门限(不是子状态, 而是下游额外闸门):
+     · "机构推不动"(s_pos_blocked_hard): 只在普通律内部生效, 且允许温和
+       爬行继续工作 —— 见 FOC_PosForceLaw 的旁路段;
+     · "到位静音"(PWM 桥臂关断): 由 FOC_PwmIdleEval 用"律已撤力"判断。 */
+typedef enum {
+    FOC_POSSUB_APPROACH = 0,     /* 普通律: S 曲线规划 + 爬行 + 积分 */
+    FOC_POSSUB_TRACK,            /* 定时轨迹在跑: 轨迹律是唯一权威 */
+    FOC_POSSUB_ARRIVED,          /* 容差内且速度已降下来: 撤力 + 清规划器 */
+    FOC_POSSUB_SETTLE,           /* 撤力保持: 到位死区 / 松手静默 / 读数冻结 */
+    FOC_POSSUB_NUM
+} FOC_PosSub_t;
+
 /* ---- 三相电流/母线电压 ---- */
 typedef struct {
     float u;                     /* U 相电流 (A) */

@@ -33,7 +33,7 @@
 
 /* 固件版本标签: 开机打一次, 并跟着 [ADCR] 每秒打一次 —— 只截日志中段也能确认
    跑的是哪一版(反复吃过"烧的不是当前源码"的亏)。 */
-#define FW_BUILD_TAG  "2026-12-06f G474 dual 10k tail3"
+#define FW_BUILD_TAG  "2026-12-06g G474 dual 10k arch"
 
 /* 零电流标定采样点数 */
 #define APP_CAL_SAMPLES   128U
@@ -51,13 +51,9 @@
 static uint8_t s_sel = 0U;
 static uint8_t s_cur = 0U;
 
-/* 采样链路常数(初始化时从 FOC_App_GetConfig 取一次, ISR 里不再查表):
+/* 采样链路常数(初始化时从 FOC_App_GetConfig 取一次, 中断里不再查表):
    k = current_sign * vref / ((res-1) * shunt*gain)  ⇒ 每 ADC 码多少安培 */
-typedef struct {
-    float k_amp_per_lsb;
-    float pwm_freq;
-} AppSampleCal_t;
-static AppSampleCal_t s_scal[CFG_MOTOR_NUM];
+static float s_amp_per_lsb[CFG_MOTOR_NUM];
 
 /* 相电流零点(ADC 码)与"标定完成"标志 —— 每台电机一套 */
 static uint16_t s_off_u[CFG_MOTOR_NUM], s_off_v[CFG_MOTOR_NUM], s_off_w[CFG_MOTOR_NUM];
@@ -787,7 +783,7 @@ static void App_ReportMain(uint32_t now)
         const FOC_Config_t *cfg = FOC_App_GetConfig(mot);
 
         s_last_main_ms[mot] = now;
-        LOGD("[MAIN] M%u t=%lums st=%d flt=%d fc=0x%04X h=%d arr=%d Pos=%.2f Tgt=%.2f err=%.2f th=%.1f Id=%.2f Iq=%.2f Iqref=%.2f vd=%.3f vq=%.3f du=%.3f spd=%.0f fb=%.0f Ipos=%.2f vsp=%.0f | ob=%.0f vp=%.0f adv=%.2f dte=%.0f | mv=%d jp=%u vs=%.0f | hl=%d gv=%d bh=%d cr=%u tm=%u sl=%u | tv=%.1f ff=%.2f tr=%.2f vob=%.0f po=%d\r\n",
+        LOGD("[MAIN] M%u t=%lums st=%d flt=%d fc=0x%04X h=%d arr=%d Pos=%.2f Tgt=%.2f err=%.2f th=%.1f Id=%.2f Iq=%.2f Iqref=%.2f vd=%.3f vq=%.3f du=%.3f spd=%.0f fb=%.0f Ipos=%.2f vsp=%.0f | ob=%.0f vp=%.0f adv=%.2f dte=%.0f | mv=%d jp=%u vs=%.0f | hl=%d gv=%d bh=%d cr=%u tm=%u sl=%u ps=%u | tv=%.1f ff=%.2f tr=%.2f vob=%.0f po=%d\r\n",
              (unsigned)(mot + 1U), (unsigned long)now,
              s.state, s.fault, (unsigned)s.fault_code,
              (int)s.hall_state,
@@ -818,6 +814,7 @@ static void App_ReportMain(uint32_t now)
              (unsigned)s.hop_cnt,
              (unsigned)s.timed_phase,
              (unsigned)s.settle,
+             (unsigned)s.pos_sub,
              s.td_verr, s.td_ff, s.td_trim, s.td_vobs,
              (int)s.pwm_idle_off);
     }
@@ -861,9 +858,9 @@ void App_OnCurrentSample(uint8_t mot)
     BSP_ADC_GetCurrentRaw(mot, &ru, &rv, &rw);
 
     if (s_off_ok[mot]) {
-        /* ★ 2026-10-24: 把 vref/((res-1)*scale)*sign 折成一个常数(s_scal 在
+        /* ★ 2026-10-24: 把 vref/((res-1)*scale)*sign 折成一个常数(s_amp_per_lsb 在
            App_Init 里算好), 中断里只乘一次。 */
-        const float k = s_scal[mot].k_amp_per_lsb;
+        const float k = s_amp_per_lsb[mot];
 
         float ou = (float)s_off_u[mot];
         float ov = (float)s_off_v[mot];
@@ -1073,14 +1070,12 @@ void App_Init(void)
 
         /* 采样链路常数(原来看门狗式地在 ISR 里第一次算, 现在一次性算好) */
         c = FOC_App_GetConfig(m);
-        s_scal[m].pwm_freq = (c != 0) ? c->pwm_freq : CFG_CTRL_FREQ_HZ;
         if (c != 0) {
             const float scale_m = c->shunt_r * c->op_gain;
             const float res     = (float)c->adc_resolution;
-            s_scal[m].k_amp_per_lsb =
-                c->current_sign * c->vref / ((res - 1.0f) * scale_m);
+            s_amp_per_lsb[m] = c->current_sign * c->vref / ((res - 1.0f) * scale_m);
         } else {
-            s_scal[m].k_amp_per_lsb = 0.0f;
+            s_amp_per_lsb[m] = 0.0f;
         }
 
         s_last_mech[m] = 1.0e9f;

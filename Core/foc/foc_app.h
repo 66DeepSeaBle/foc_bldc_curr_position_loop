@@ -277,6 +277,8 @@ typedef struct {
     uint8_t   give;
     uint8_t   block;
     uint8_t   settle;
+    uint8_t   pos_sub;          /* FOC_PosSub_t: 位置环子状态(0=APPROACH 1=TRACK
+                                   2=ARRIVED 3=SETTLE) —— 日志里 ps=N */
     uint16_t  hop_cnt;
     uint8_t   timed_phase;      /* 0=无轨迹, 1..9=轨迹段号 */
 

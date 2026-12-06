@@ -80,6 +80,7 @@ typedef struct {
     uint32_t  pos_settle_etick;
     uint32_t  pos_settle_tick;
     uint8_t   pos_settling;
+    uint8_t   pos_sub;          /* ★ P1: FOC_PosSub_t —— 位置环子状态(出力/撤力仲裁) */
     int8_t    pos_soft_dir;
     uint32_t  pos_soft_end_tick;
     uint32_t  pos_soft_etick0;
@@ -195,6 +196,7 @@ static FOC_Priv_t s_priv[CFG_MOTOR_NUM];
 #define s_pos_settle_etick     (s_priv[mi].pos_settle_etick)
 #define s_pos_settle_tick      (s_priv[mi].pos_settle_tick)
 #define s_pos_settling         (s_priv[mi].pos_settling)
+#define s_pos_sub              (s_priv[mi].pos_sub)
 #define s_pos_soft_dir         (s_priv[mi].pos_soft_dir)
 #define s_pos_soft_end_tick    (s_priv[mi].pos_soft_end_tick)
 #define s_pos_soft_etick0      (s_priv[mi].pos_soft_etick0)
@@ -2214,14 +2216,35 @@ static void FOC_App_SetSpeedInt(float deg_s)
     if (s_accmax_deg_s2 > 40000.0f) { s_accmax_deg_s2 = 40000.0f; }
 }
 
-static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
+/* ==========================================================================
+ * ★★★ 2026-12-06 (架构评审 P1/P2) 位置环拆成 6 段 + 显式子状态机
+ * --------------------------------------------------------------------------
+ *  原来 FOC_DoPositionLoop 是一个 1260 行的函数, 把六件互相独立的事揉在一起:
+ *    ① 输入/诊断   角度更新、两路测速融合、动-静判定、跑飞保护、堵转看门狗
+ *    ② 轨迹心跳    定时轨迹的段号推进 与 "到位且真的停住" 收尾
+ *    ③ 子状态检测  脱困刹车 / 误差翻号 / 到位死区 / 松手静默 / 读数冻结
+ *    ④ 轨迹律      定时轨迹的摩擦前馈 + 位置微调 + 阻尼 + α-β 观测器
+ *    ⑤ 普通律      S 曲线速度规划 + 温柔爬行 + 位置积分 + 五道旁路保护
+ *    ⑥ 输出        兜底钳位 + 电流环积分预置 + 下发 + 分段计时
+ *
+ *  ★ 为什么要拆(见架构评审 P1/M2): 所有"到点后噪声/突然跳一个齿槽"的历史 bug
+ *    都出在这一段, 而它是 1260 行、最深 6 层嵌套 —— 改任何一处都得通读全文。
+ *    现在 FOC_DoPositionLoop 只负责"谁在什么时候跑", 每段各有独立函数名。
+ * ========================================================================== */
+
+/* --------------------------------------------------------------------------
+ * ① 输入 + 诊断(每拍必跑, 不能降频)
+ * 返回 0 = 本拍已结束(力矩探针在跑 / 已判跑飞进 FAULT)
+ * -------------------------------------------------------------------------- */
+static uint8_t FOC_PosInput_Update(FOC_Control_t *foc, float dt_s,
+                                   float *erpm_out, float *pos_deg_out,
+                                   uint32_t *err_run_out)
 {
     uint8_t mi = foc->config.motor_id;
     float erpm_now;
-    float iq_target;
     float pos_now_deg;
     int8_t saved_torque;
-    uint32_t err_run = 0U;   /* "err 已连续超差"的拍数(见下面的堵转看门狗) */
+    uint32_t err_run = 0U;
 
     s_pre_t0 = BSP_Cycle_Now();  /* ★ 拆分计时: PRE 段的起点 */
     /* ★ 2026-10-11ag "机构推不动"只当 3s, 之后自动重试(见 POS_BLOCK_RETRY_TICKS) */
@@ -2255,14 +2278,14 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
                  (int)(AngleObserver_GetMechDeg(&foc->angle, foc->config.pole_pairs)
                        * 1000.0f));
             FOC_UpdateCurrent(foc);
-            return;
+            return 0U;
         }
         saved_torque = foc->torque_dir;
         foc->torque_dir = 1;                      /* 探针符号==probe_iq_A */
         foc->current_loop.iq_ref = foc->probe_iq_A;
         FOC_UpdateCurrent(foc);
         foc->torque_dir = saved_torque;
-        return;
+        return 0U;
     }
 
     /* 真实机械角度(多圈累加), 取代原先的 "转速×0.1" 伪位置 */
@@ -2409,7 +2432,7 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
                  (int)e, (int)s_pos_err_allow);
             FOC_Control_SetFault(foc, 0x0010);
             s_pos_fast_cnt = 0U;
-            return;
+            return 0U;
         }
     }
     if (fabsf(s_pos_erpm_filt) > 1500.0f) {
@@ -2418,7 +2441,7 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
             LOGW("[POS] RUNAWAY: |vsp|=%deRPM -> FAULT\r\n", (int)s_pos_erpm_filt);
             FOC_Control_SetFault(foc, 0x0011);
             s_pos_fast_cnt = 0U;
-            return;
+            return 0U;
         }
     } else {
         s_pos_fast_cnt = 0U;
@@ -2456,82 +2479,18 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
         }
     }
 
-    /* ★★★ cal25 位置律分频门（见 POS_LAW_DIV 的说明）
-       到这里为止，下面这些**已经按控制拍频跑完了**（不能降）:
-         FOC_UpdateAngle / 霍尔边沿计数 / 10ms 测速窗 / s_pos_erpm_filt /
-         100ms 扇区窗 / 跑飞保护 / 堵转看门狗
-       从这里开始才是"外层位置律"（带宽 3Hz）。分频后跳过的拍只跑电流环，
-       foc->current_loop.iq_ref / id_ref 沿用上一拍的值。
-       ⚠ 计时打点(s_law_t0 / PRE 段累加)必须放在 #if 外面 —— 它们原来只在
-         分频门里执行, POS_LAW_DIV=1 时整段被编译掉 ⇒ s_law_t0 永不更新,
-         [PROF] 的 LAW 会打出 DWT->CYCCNT 级别的假数据(实测 avg=844us
-         max=11.7s)、PRE 恒为 0。 */
-#if (POS_LAW_DIV > 1U)
-    {
-        if (++s_law_div < (uint8_t)POS_LAW_DIV) {
-            FOC_ProfAcc(BSP_Cycle_Now() - s_pre_t0,
-                        &s_pre_cyc_sum, &s_pre_cyc_max, &s_pre_cyc_cnt);
-            FOC_UpdateCurrent(foc);      /* 本拍: 只更新角度 + 电流环 */
-            return;
-        }
-        s_law_div = 0U;
-        dt_s *= (float)POS_LAW_DIV;      /* 外层律的真实步长 = N 拍 */
-    }
-#endif
-    s_law_t0 = BSP_Cycle_Now();              /* ★ 位置律开始计时(与 DIV 无关) */
-    FOC_ProfAcc(s_law_t0 - s_pre_t0,
-                &s_pre_cyc_sum, &s_pre_cyc_max, &s_pre_cyc_cnt);
+    *erpm_out    = erpm_now;
+    *pos_deg_out = pos_now_deg;
+    *err_run_out = err_run;
+    return 1U;
+}
 
-    /* ---- 位置环律 v4 (2026-10-01): 到位完全撤力矩; 运动中 P + 限幅阻尼 + 门控积分 ----
-       v1(纯 PD kp=0.025) 出不了力; v2(+积分 kp=0.06) 到位后在目标周围 ±1 个霍尔
-       扇区、~3Hz 振荡; v3(低增益+强阻尼+速度门控积分) 能把目标走到了
-       (`Pos=90.00 err=-0.00 arr=1`、`Pos=44.48 arr=1` 都出现过), 但**到位后
-       会嗡嗡振**: 日志显示 err=0.00 而 `vsp=±250eRPM`、`Iqref` 在 ±1.7A 来回。
-       原因: err≈0 ⇒ 电流全部来自阻尼项 -kd*v, 而 v 在霍尔边界抖动时是尖刺,
-       乘 kd=0.006 就变成 ±1.5A 真电流 —— 把机构掘起(交叉堆掘/爬行),
-       偏偏位置反馈对扇区内的掘动又"看不见"(adv 被限幅) ⇒ 自激嗡嗡。
-       v4: ① 到位(|err|<容差) 时 **完全撤力矩**(靠静摩擦保持, 不发热, 也不会
-       自激); ② 运动中阻尼项限幅 ±0.7A, 不让测速尖刺直接变成大电流。
-       v4 的关键还有**不要让总电流饱和**: 饱和后 iq=clamp(p+d+∫) 里阻尼项被
-       限幅吃掉 ⇒ 阻尼完全失去权限, 控制律退化成继电器 ⇒ 必然极限环
-       (日志: Tgt=0 时 Iqref 恒 ±1.80A 来回、vsp ±700、Pos 在 ±16° 之间荡)。
-       所以把 总限幅压到 1.6A、积分限幅压到 0.7A:
-         卡住时 p+∫ ≤ 0.66+0.7 = 1.36A > 起动阈值 ~1.15A ⇒ 起得来;
-         动起来时 p+d+∫ ≈ 0.66-0.7+0.7 = 0.66A < 阈值 ⇒ 自然减速停住。 */
-    {
-        float err = foc->position_loop.pos_err_deg;
-        /* ★★ 2026-10-11r: 位置环用**可信速度**。50ms 净位移判定"没在动"时,
-           直接把速度当 0 —— 不是丢弃, 而是不去理会它:
-             ① 阻尼项 Kv×(v_cmd−v) 不再被 ±100eRPM 的假速度灌成 ±0.8A 真电流
-                (这电流正是把转子从齿槽里推出去、读数跳半个扇区、误差翻号、
-                 再反向推的那台"发动机", 用户看到的就是"到目标后一直摆");
-             ② "|v|<40" 的温柔脱困区/到位撤力/积分门控立刻能成立 ⇒ 近目标
-                只剩被 0.8A 限幅的积分(0.8A < 破黏 1.15A) ⇒ 推不动 ⇒ 真的静。 */
-        /* ★★ 2026-10-11ab: 上面这条把 v 当 0 的做法近目标“过火”了 ——
-           实测(10-11aa 日志)转子从目标冲出去后以 **200~570eRPM** 倒滑
-           (ob/vp/vsp 三路一致、`mv=1`, 即真在动), 而 `v` 被当 0 ⇒
-             ① `|v|<40` 成立 ⇒ 温柔区 **把驱动清零** ⇒ 什么都不做，转子白滑 20~40°;
-             ② 后面分档限幅判不出”驱动/刹车“ ⇒ 驱动给了 2.5A(见文件末尾注释)。
-           改为: “200ms 内净跨过扇区(位置上确实在走) **且** 滤波速度超过齿槽能
-           擒住的上限(POS_CAPTURE_ERPM=150eRPM=225°/s)” ⇒ 认为真在动。
-           低速时不认(转子会被齿槽自己接住, 而且避免 10-11w 那种"把半个
-           扇区的抖动乘 Kv 变成方波电流"的病)。 */
-        uint8_t moving = ((foc->tick - foc->hall.edge_tick) < POS_EDGE_MOVE_TICKS)
-                             ? 1U : 0U;
-        float v   = (s_pos_flying || s_pos_move || moving)
-                        ? s_pos_erpm_filt : 0.0f;
-        /* ★★ 2026-10-11ah 符号校正(近目标极限环的"发动机"之一):
-           滤波速度(τ=12ms)**在换向瞬间**还带着旧方向的数值 —— 实测
-           `Tgt=180` 时 `vsp=+205eRPM` 而 `vp=-462eRPM`(转子明明在倒着走),
-           环路拿它去"刹车"就变成**顺着运动方向推** ⇒ 每换一次向就往振荡里
-           灌一次能量 ⇒ ±13° 永动。瞬时估计 `erpm_now`(10ms 位置差分/边沿,
-           上面已经和观测器做过同号仲裁)的方向是可靠的 ⇒ 只借它的**符号**,
-           幅值仍用滤波值(平滑), 这样既不带相位滞后也不会反向出错。 */
-        if (v != 0.0f && (v * erpm_now) < 0.0f) v = -v;
-        /* ★★ 2026-10-11aj “真在飞”(快判据, 见 POS_DIR_RUN_MIN) */
-        uint8_t flying_fast =
-            ((s_pos_dir_run >= POS_DIR_RUN_MIN) &&
-             ((foc->tick - foc->hall.edge_tick) < POS_DIR_RUN_TICKS)) ? 1U : 0U;
+/* --------------------------------------------------------------------------
+ * ② 定时轨迹心跳: 推进段号 + 判定收尾(与下面走哪条出力分支无关)
+ * -------------------------------------------------------------------------- */
+static void FOC_PosTrajHeartbeat(FOC_Control_t *foc, float err)
+{
+    uint8_t mi = foc->config.motor_id;
 
         /* ★★ 2026-10-11ag 定时轨迹的"心跳"放在这里(与下面走哪一条分支无关) ----
            原来只在"速度规划"那条分支里推进并结束 ⇒ 一旦转子落在到位/死区分支
@@ -2608,6 +2567,15 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
                 }
             }
         }
+}
+
+/* --------------------------------------------------------------------------
+ * ③ 子状态检测: 五个检测器只**更新各自的标志/计时器**, 不决定出力。
+ *    出力决策在 FOC_PosForceLaw() 里由 s_pos_sub 一次性仲裁。
+ * -------------------------------------------------------------------------- */
+static void FOC_PosGateUpdate(FOC_Control_t *foc, float err)
+{
+    uint8_t mi = foc->config.motor_id;
 
         /* ---- 脱困刹车计时(2026-10-11j) ----
            堵转(边沿间隔 > 400ms)期间置标志; 一出现新边沿且近目标 ⇒ 启动一段
@@ -2729,68 +2697,17 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
             s_pos_freeze_t0   = 0U;
             s_pos_freeze_tick = 0U;
         }
+}
 
-        /* ★★ 2026-10-11ap: 轨迹激活期间这几条全部让位 —— 它们靠读数/测速
-           判"停没停", 而本机这两样在运动中都不可信; 实测 `8` 中段就是被
-           它们抢走控制权后在 ±2.5A 打摆。 */
-        if (!s_tm_active && (s_pos_hold || s_pos_settling || s_pos_frozen)) {
-            /* ① 已停在目标齿槽里(hl) 或 ② 刚跨过一条近目标边界(sl, settle):
-               一律**完全撤力**(靠齿槽本身保持), 并且不再理会任何速度估计 ——
-               这个区间里它们全是尖刺, 一理就自激(含"换向时带旧符号"那一种)。 */
-            iq_target = 0.0f;
-            s_pos_integ = 0.0f;
-            s_pos_v_cmd = 0.0f;
-            s_pos_a_cmd = 0.0f;
-            s_pos_kick_end_tick  = 0U;
-            s_pos_kick_next_tick = 0U;
-        } else if (fabsf(err) < foc->position_loop.arrive_tol_deg &&
-                   fabsf(v) < POS_ARRIVE_V_ERPM) {
-            /* 到位(且在容差内已经不快了): 撤力矩 + 清零积分 */
-            iq_target = 0.0f;
-            s_pos_integ = 0.0f;   /* ★10-11k: 到位就是"放手", 积分直接清零(原来只泄放) */
-            /* 到位即清脉冲与规划器: 下次移动可从零开始 */
-            s_pos_kick_end_tick  = 0U;
-            s_pos_kick_next_tick = 0U;
-            s_pos_arm_tick       = 0U;
-            s_pos_v_cmd = 0.0f;
-            s_pos_a_cmd = 0.0f;
-        } else {
-            /* ⚠ 2026-10-11b: 进门多了"|v|<POS_ARRIVE_V_ERPM"这一条 —— 原来只要
-               |err|<6° 就拓力矩, 而进容差时往往还有上百 eRPM 速度 ⇒ 靠惯性滑出去
-               一个齿槽(15°)又变超差 ⇒ 在容差带边上反复。现在 "还在飞" 就不撤力矩,
-               继续由下面的速度环把它杀回到接近 0 再撒手。 */
-            /* ======== 位置 → 速度规划: jerk 受限 S 曲线 (2026-10-09j) ========
-               用户要求"启动慢加速 → 匀速 → 接近目标减速"并按段划分。这里用
-               加加速度受限的 S 曲线速度规划器, 7 个自然段(加速、减速各自再细分
-               就是常说的 9 段):
-                 ①加速起头(jerk+) ②恒加速 ③加速收尾(jerk-) ④匀速
-                 ⑤减速起头(jerk-) ⑥恒减速 ⑦减速收尾(jerk+)
-               ★ 与上一版的关键区别: 上一版只"限速不跟踪" ⇒ 驱动(P+积分 1.5~2.4A)
-                 要靠 0.015×超速 去平衡 ⇒ 实际速度会稳在"允许速度 + 驱动/0.015"
-                 (比允许速度高一倍!) ⇒ 过冲、目标附近大幅左右摆(实测 Tgt=180
-                 在 120°~200° 之间荡)。现在速度是**被命令并被跟踪**的:
-                      iq = Kv×(v_cmd − v) + 位置积分
-                 速度被真正压在规划曲线上, 接近目标时 v_cmd→0 ⇒ 平滑停住。
-               ★ 也不再要位置 P 项: P 与速度环互相顶正是"高出允许速度一倍"的
-                 成因; 位置静差交给积分(它本来就是位置积分), 而积分只在"卡住
-                 不动"时增长(破齿槽用), 不参与正常运动 ⇒ 不会来回摆。 */
-            float iq_drive;
-            uint8_t hop = 0U;      /* 2026-10-11s: 本拍是否在"有意掰一格" */
-            {
-                float dist = fabsf(err);
+/* --------------------------------------------------------------------------
+ * ④ 定时轨迹律(命令 `t<角度> d<秒>`): 摩擦前馈 + 位置微调 + 阻尼 + 观测器
+ *    out_v_tgt: 只用于"积分开闸计时"与日志, 不作为电流指令
+ * -------------------------------------------------------------------------- */
+static void FOC_PosTrajLaw(FOC_Control_t *foc, float err, float pos_now_deg,
+                           float dt_s, float *v_tgt)
+{
+    uint8_t mi = foc->config.motor_id;
 
-                /* 巡航限速 与 进近减速曲线 v=√(2ad) */
-                float v_lim = (dist < POS_DECEL_ZONE_DEG)
-                                  ? POS_DECEL_K_ERPM * sqrtf(dist)
-                                  : POS_VCRUISE_ERPM;
-                if (v_lim > POS_VCRUISE_ERPM) v_lim = POS_VCRUISE_ERPM;
-                float v_tgt = (err > 0.0f) ? v_lim : -v_lim;
-
-                /* ★★ 2026-10-11ae 定时轨迹接管速度规划(命令 `t<角度> d<秒>`):
-                   直接用轨迹的"位置参考 + 速度前馈"代替 v=14√d 那套。
-                   ⚠ 这里只改 v_tgt(及其后级限流/电流环), 不动后面的近目标
-                   逻辑 —— 轨迹走完(t>=T)自动交回普通逻辑收尾。 */
-                if (s_tm_active) {
                     float t   = (float)(foc->tick - s_tm_t0) / (float)FOC_CTRL_HZ;
                     float Tm  = (float)s_tm_Ttick / (float)FOC_CTRL_HZ;
                     float ta, tc, td, tapp;
@@ -3019,11 +2936,72 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
                             if (s_tm_vobs < -POS_TM_OBS_VMAX_DEG_S) s_tm_vobs = -POS_TM_OBS_VMAX_DEG_S;
                         }
                     }
-                    v_tgt = v_eff / 1.5f;    /* 仅供积分开闸/日志参考(不用作电流) */
+                    *v_tgt = v_eff / 1.5f;    /* 仅供积分开闸/日志参考(不用作电流) */
                     /* ★★ 2026-10-11ap: 轨迹期间位置积分与爬行状态一律清零 ——
                        轨迹律是唯一权威, 不许"破齿槽助手"再叠上来。 */
                     s_pos_integ   = 0.0f;
                     s_pos_soft_on = 0U;
+}
+
+/* --------------------------------------------------------------------------
+ * ⑤b 普通律(没有定时轨迹时的默认律)
+ * --------------------------------------------------------------------------
+ *  内容(全部为原 FOC_DoPositionLoop 里那一大段, 逐字搬过来):
+ *    · S 曲线速度规划(巡航限速 + v=K√d 进近减速 + jerk/加速度限幅)
+ *    · 定时轨迹的分发(有轨迹就交给 FOC_PosTrajLaw)
+ *    · 贴近目标的"温柔爬行"(CREEP: 按连续失败次数逐级加大电流)
+ *    · 位置积分(只在真堵转时才长, 见 POS_INTEG_* )
+ *    · 五道旁路保护: 脱困刹车 / 超速保险 / 破黏脉冲 / 抖动抑制 / 分档限幅
+ *
+ *  ⚠ 这些量互相耦合很深(共享 iq_drive/hop/v_tgt/dist 等中间量), 再往下切会
+ *    把中间量变成一堆出参, 反而更难读。所以保持为一个"一个职责 = 普通律"的
+ *    函数; 真正需要单独改的(轨迹律/子状态/输入/输出)已经拆出去了。
+ * -------------------------------------------------------------------------- */
+static float FOC_PosApproachLaw(FOC_Control_t *foc, float err, float v,
+                                uint8_t flying_fast, float pos_now_deg,
+                                float dt_s, uint32_t err_run)
+{
+    uint8_t mi = foc->config.motor_id;   /* 下面用到的 s_pos_ / s_tm_ 宏都依赖它 */
+    float iq_target = 0.0f;
+
+            /* ⚠ 2026-10-11b: 进门多了"|v|<POS_ARRIVE_V_ERPM"这一条 —— 原来只要
+               |err|<6° 就拓力矩, 而进容差时往往还有上百 eRPM 速度 ⇒ 靠惯性滑出去
+               一个齿槽(15°)又变超差 ⇒ 在容差带边上反复。现在 "还在飞" 就不撤力矩,
+               继续由下面的速度环把它杀回到接近 0 再撒手。 */
+            /* ======== 位置 → 速度规划: jerk 受限 S 曲线 (2026-10-09j) ========
+               用户要求"启动慢加速 → 匀速 → 接近目标减速"并按段划分。这里用
+               加加速度受限的 S 曲线速度规划器, 7 个自然段(加速、减速各自再细分
+               就是常说的 9 段):
+                 ①加速起头(jerk+) ②恒加速 ③加速收尾(jerk-) ④匀速
+                 ⑤减速起头(jerk-) ⑥恒减速 ⑦减速收尾(jerk+)
+               ★ 与上一版的关键区别: 上一版只"限速不跟踪" ⇒ 驱动(P+积分 1.5~2.4A)
+                 要靠 0.015×超速 去平衡 ⇒ 实际速度会稳在"允许速度 + 驱动/0.015"
+                 (比允许速度高一倍!) ⇒ 过冲、目标附近大幅左右摆(实测 Tgt=180
+                 在 120°~200° 之间荡)。现在速度是**被命令并被跟踪**的:
+                      iq = Kv×(v_cmd − v) + 位置积分
+                 速度被真正压在规划曲线上, 接近目标时 v_cmd→0 ⇒ 平滑停住。
+               ★ 也不再要位置 P 项: P 与速度环互相顶正是"高出允许速度一倍"的
+                 成因; 位置静差交给积分(它本来就是位置积分), 而积分只在"卡住
+                 不动"时增长(破齿槽用), 不参与正常运动 ⇒ 不会来回摆。 */
+            float iq_drive;
+            uint8_t hop = 0U;      /* 2026-10-11s: 本拍是否在"有意掰一格" */
+            {
+                float dist = fabsf(err);
+
+                /* 巡航限速 与 进近减速曲线 v=√(2ad) */
+                float v_lim = (dist < POS_DECEL_ZONE_DEG)
+                                  ? POS_DECEL_K_ERPM * sqrtf(dist)
+                                  : POS_VCRUISE_ERPM;
+                if (v_lim > POS_VCRUISE_ERPM) v_lim = POS_VCRUISE_ERPM;
+                float v_tgt = (err > 0.0f) ? v_lim : -v_lim;
+
+                /* ★★ 2026-10-11ae 定时轨迹接管速度规划(命令 `t<角度> d<秒>`):
+                   直接用轨迹的"位置参考 + 速度前馈"代替 v=14√d 那套。
+                   ⚠ 这里只改 v_tgt(及其后级限流/电流环), 不动后面的近目标
+                   逻辑 —— 轨迹走完(t>=T)自动交回普通逻辑收尾。 */
+
+                if (s_tm_active != 0U) {
+                    FOC_PosTrajLaw(foc, err, pos_now_deg, dt_s, &v_tgt);
                 } else {
                     s_tm_vprev_valid = 0U;
                 }
@@ -3413,36 +3391,115 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
                 }
             }
             }   /* ← 2026-10-11ap: 关闭"轨迹期间跳过旁路逻辑" */
-        }
 
-        /* ★★ 2026-10-11ab 近目标"驱动电流"硬限 —— **本轮抖动的直接主因**:
-           实测(10-11aa 日志) `t=50715 Pos=163.52 err=16.48 Iqref=+2.50 vsp=-236`
-           —— 转子在 16° 外用 2.5A 往回推: 净 1.32A ⇒ 13200°/s² ⇒ 到目标时速度
-           660°/s, **远超齿槽能擒住的 195°/s** ⇒ 冲过目标 1~2 个齿槽、再被反碰
-           ⇒ `156↔195` 的持续摆动(用户: "4 还是抖动")。
-           而 2.5A 会出现, 是因为位置环把 `v` 强制当 0(没在飞) ⇒ 判不出
-           "这是驱动还是刹车" ⇒ 走了驱动档 2.5A(见上面 v 的注释)。
-           物理规律: 近目标要"刚好过破黏"就够 —— 距离 d 越大所需的净加速度
-           越小(a = v_cap²/2d), 所以 **任何 d 下 1.30A 都刚好**:
-             d=15.5° ⇒ 1.30A ⇒ 末速 195°/s ✓ ; d=31° ⇒ 1.24A ✓
-           于是:
-             · 转子**停着**(≥400ms 无边沿) ⇒ 允许到 POS_SOFT_IQ_MAX_A(1.6A,
-               破黏最深的一格) —— 这是唯一能让它离开齿槽的手段;
-             · 转子**一动** ⇒ 驱动方向一律 ≤1.30A(再大只会积累冲过目标的动能);
-             · 电流**反着**运动方向(真刹车) ⇒ 仍可到 2.5A。
-           这条放在最后(压过阻尼/脉冲/脱困刹车/积分), 保证近目标不会"越推越摆"。 */
-        if (!s_tm_active && fabsf(err) < POS_SOFT_ZONE_DEG && !s_pos_flying) {
-            uint8_t quiet   = ((foc->tick - foc->hall.edge_tick) > POS_SOFT_QUIET_TICKS)
-                              ? 1U : 0U;
-            uint8_t braking = ((fabsf(v) >= POS_CAPTURE_ERPM) &&
-                               ((v > 0.0f && iq_target < 0.0f) ||
-                                (v < 0.0f && iq_target > 0.0f))) ? 1U : 0U;
-            float   lim     = quiet ? POS_SOFT_IQ_MAX_A : POS_SOFT_IQ_A;
-            if (braking) lim = POS_DAMP_MAX_A;
-            if (iq_target >  lim) iq_target =  lim;
-            if (iq_target < -lim) iq_target = -lim;
-        }
+    return iq_target;
+}
+
+/* --------------------------------------------------------------------------
+ * ⑤ 出力决策
+ * --------------------------------------------------------------------------
+ *  ★★ 2026-12-06 (P1) 这里原来是三路 if/else 链, 而"能不能给力"由 6 个散落的布尔
+ *     标志临时拼出来(hard-coded 优先级藏在 else-if 的顺序里)。历史 bug 里的
+ *     "夹缝"就是这么来的: 两个标志的门限一旦不一致, 就有一段误差区间谁也
+ *     不管(实测 4~8° 不静音、6~13° 无限期硬开关)。
+ *     现在先把优先级显式写成一个枚举 s_pos_sub, 再按它 switch ——
+ *     问"这一拍该不该出力"只有一个地方可看, 日志里也能直接读到 ps=N。
+ *
+ *     优先级(与历史行为完全一致, 后面的覆盖前面的):
+ *       APPROACH(普通律) → TRACK(轨迹) → ARRIVED(容差内且不快) → SETTLE(撤力)
+ * -------------------------------------------------------------------------- */
+static float FOC_PosForceLaw(FOC_Control_t *foc, float err, float v,
+                             uint8_t flying_fast, float pos_now_deg,
+                             float dt_s, uint32_t err_run)
+{
+    uint8_t mi = foc->config.motor_id;
+    float iq_target = 0.0f;
+
+    s_pos_sub = FOC_POSSUB_APPROACH;
+    if (s_tm_active != 0U) {
+        s_pos_sub = FOC_POSSUB_TRACK;
     }
+    if ((fabsf(err) < foc->position_loop.arrive_tol_deg) &&
+        (fabsf(v) < POS_ARRIVE_V_ERPM)) {
+        s_pos_sub = FOC_POSSUB_ARRIVED;
+    }
+    if ((s_tm_active == 0U) &&
+        (s_pos_hold || s_pos_settling || s_pos_frozen)) {
+        s_pos_sub = FOC_POSSUB_SETTLE;
+    }
+
+    switch (s_pos_sub) {
+    case FOC_POSSUB_SETTLE: {      /* 撤力: 到位死区 / 松手静默 / 读数冻结 */
+        /* ★★ 2026-10-11ap: 轨迹激活期间这几条全部让位 —— 它们靠读数/测速
+           判"停没停", 而本机这两样在运动中都不可信; 实测 `8` 中段就是被
+           它们抢走控制权后在 ±2.5A 打摆。 */
+        /* ① 已停在目标齿槽里(hl) 或 ② 刚跨过一条近目标边界(sl, settle):
+           一律**完全撤力**(靠齿槽本身保持), 并且不再理会任何速度估计 ——
+           这个区间里它们全是尖刺, 一理就自激(含"换向时带旧符号"那一种)。 */
+        iq_target = 0.0f;
+        s_pos_integ = 0.0f;
+        s_pos_v_cmd = 0.0f;
+        s_pos_a_cmd = 0.0f;
+        s_pos_kick_end_tick  = 0U;
+        s_pos_kick_next_tick = 0U;
+        break;
+    }
+    case FOC_POSSUB_ARRIVED: {     /* 容差内且已不快: 撤力 + 清规划器 */
+        /* 到位(且在容差内已经不快了): 撤力矩 + 清零积分 */
+        iq_target = 0.0f;
+        s_pos_integ = 0.0f;   /* ★10-11k: 到位就是"放手", 积分直接清零(原来只泄放) */
+        /* 到位即清脉冲与规划器: 下次移动可从零开始 */
+        s_pos_kick_end_tick  = 0U;
+        s_pos_kick_next_tick = 0U;
+        s_pos_arm_tick       = 0U;
+        s_pos_v_cmd = 0.0f;
+        s_pos_a_cmd = 0.0f;
+        break;
+    }
+    default: {                     /* TRACK(轨迹) / APPROACH(普通律): 出力 */
+        iq_target = FOC_PosApproachLaw(foc, err, v, flying_fast,
+                                       pos_now_deg, dt_s, err_run);
+        break;
+    }
+    }
+
+    /* ★★ 2026-10-11ab 近目标"驱动电流"硬限 —— **本轮抖动的直接主因**:
+       实测(10-11aa 日志) `t=50715 Pos=163.52 err=16.48 Iqref=+2.50 vsp=-236`
+       —— 转子在 16° 外用 2.5A 往回推: 净 1.32A ⇒ 13200°/s² ⇒ 到目标时速度
+       660°/s, **远超齿槽能擒住的 195°/s** ⇒ 冲过目标 1~2 个齿槽、再被反碰
+       ⇒ `156↔195` 的持续摆动(用户: "4 还是抖动")。
+       而 2.5A 会出现, 是因为位置环把 `v` 强制当 0(没在飞) ⇒ 判不出
+       "这是驱动还是刹车" ⇒ 走了驱动档 2.5A(见上面 v 的注释)。
+       物理规律: 近目标要"刚好过破黏"就够 —— 距离 d 越大所需的净加速度
+       越小(a = v_cap²/2d), 所以 **任何 d 下 1.30A 都刚好**:
+         d=15.5° ⇒ 1.30A ⇒ 末速 195°/s ✓ ; d=31° ⇒ 1.24A ✓
+       于是:
+         · 转子**停着**(≥400ms 无边沿) ⇒ 允许到 POS_SOFT_IQ_MAX_A(1.6A,
+           破黏最深的一格) —— 这是唯一能让它离开齿槽的手段;
+         · 转子**一动** ⇒ 驱动方向一律 ≤1.30A(再大只会积累冲过目标的动能);
+         · 电流**反着**运动方向(真刹车) ⇒ 仍可到 2.5A。
+       这条放在最后(压过阻尼/脉冲/脱困刹车/积分), 保证近目标不会"越推越摆"。 */
+    if (!s_tm_active && fabsf(err) < POS_SOFT_ZONE_DEG && !s_pos_flying) {
+        uint8_t quiet   = ((foc->tick - foc->hall.edge_tick) > POS_SOFT_QUIET_TICKS)
+                          ? 1U : 0U;
+        uint8_t braking = ((fabsf(v) >= POS_CAPTURE_ERPM) &&
+                           ((v > 0.0f && iq_target < 0.0f) ||
+                            (v < 0.0f && iq_target > 0.0f))) ? 1U : 0U;
+        float   lim     = quiet ? POS_SOFT_IQ_MAX_A : POS_SOFT_IQ_A;
+        if (braking) lim = POS_DAMP_MAX_A;
+        if (iq_target >  lim) iq_target =  lim;
+        if (iq_target < -lim) iq_target = -lim;
+    }
+
+    return iq_target;
+}
+
+/* --------------------------------------------------------------------------
+ * ⑥ 输出: 兜底钳位 + 电流环积分预置 + 写指令
+ * -------------------------------------------------------------------------- */
+static void FOC_PosOutput(FOC_Control_t *foc, float iq_target)
+{
+    uint8_t mi = foc->config.motor_id;
 
     /* 指令兜底 + 大阶跃预置积分 + 下发 */
     /* ★10-11k 兜底: 任何非有限/离谱的值都不许进电流环(实测日志出现过
@@ -3461,6 +3518,116 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
     s_pos_iq_prev = iq_target;
     foc->current_loop.id_ref = 0.0f;
     foc->current_loop.iq_ref = iq_target;
+}
+
+/* --------------------------------------------------------------------------
+ * 位置环主调度: 只负责"谁在什么时候跑"
+ * -------------------------------------------------------------------------- */
+static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
+{
+    uint8_t mi = foc->config.motor_id;
+    float erpm_now;
+    float pos_now_deg;
+    float err;
+    float v;
+    uint8_t flying_fast;
+    float iq_target;
+    uint32_t err_run = 0U;
+
+    /* ---- ① 输入 + 诊断(每拍必跑) ---- */
+    if (FOC_PosInput_Update(foc, dt_s, &erpm_now, &pos_now_deg, &err_run) == 0U) {
+        return;                 /* 探针在跑 / 已判跑飞 ⇒ 本拍结束 */
+    }
+
+    /* ★★★ cal25 位置律分频门（见 POS_LAW_DIV 的说明）
+       到这里为止，下面这些**已经按控制拍频跑完了**（不能降）:
+         FOC_UpdateAngle / 霍尔边沿计数 / 10ms 测速窗 / s_pos_erpm_filt /
+         100ms 扇区窗 / 跑飞保护 / 堵转看门狗
+       从这里开始才是"外层位置律"（带宽 3Hz）。分频后跳过的拍只跑电流环，
+       foc->current_loop.iq_ref / id_ref 沿用上一拍的值。
+       ⚠ 计时打点(s_law_t0 / PRE 段累加)必须放在 #if 外面 —— 它们原来只在
+         分频门里执行, POS_LAW_DIV=1 时整段被编译掉 ⇒ s_law_t0 永不更新,
+         [PROF] 的 LAW 会打出 DWT->CYCCNT 级别的假数据(实测 avg=844us
+         max=11.7s)、PRE 恒为 0。 */
+#if (POS_LAW_DIV > 1U)
+    {
+        if (++s_law_div < (uint8_t)POS_LAW_DIV) {
+            FOC_ProfAcc(BSP_Cycle_Now() - s_pre_t0,
+                        &s_pre_cyc_sum, &s_pre_cyc_max, &s_pre_cyc_cnt);
+            FOC_UpdateCurrent(foc);      /* 本拍: 只更新角度 + 电流环 */
+            return;
+        }
+        s_law_div = 0U;
+        dt_s *= (float)POS_LAW_DIV;      /* 外层律的真实步长 = N 拍 */
+    }
+#endif
+    s_law_t0 = BSP_Cycle_Now();              /* ★ 位置律开始计时(与 DIV 无关) */
+    FOC_ProfAcc(s_law_t0 - s_pre_t0,
+                &s_pre_cyc_sum, &s_pre_cyc_max, &s_pre_cyc_cnt);
+
+    /* ---- 位置环律 v4 (2026-10-01): 到位完全撤力矩; 运动中 P + 限幅阻尼 + 门控积分 ----
+       v1(纯 PD kp=0.025) 出不了力; v2(+积分 kp=0.06) 到位后在目标周围 ±1 个霍尔
+       扇区、~3Hz 振荡; v3(低增益+强阻尼+速度门控积分) 能把目标走到了
+       (`Pos=90.00 err=-0.00 arr=1`、`Pos=44.48 arr=1` 都出现过), 但**到位后
+       会嗡嗡振**: 日志显示 err=0.00 而 `vsp=±250eRPM`、`Iqref` 在 ±1.7A 来回。
+       原因: err≈0 ⇒ 电流全部来自阻尼项 -kd*v, 而 v 在霍尔边界抖动时是尖刺,
+       乘 kd=0.006 就变成 ±1.5A 真电流 —— 把机构掘起(交叉堆掘/爬行),
+       偏偏位置反馈对扇区内的掘动又"看不见"(adv 被限幅) ⇒ 自激嗡嗡。
+       v4: ① 到位(|err|<容差) 时 **完全撤力矩**(靠静摩擦保持, 不发热, 也不会
+       自激); ② 运动中阻尼项限幅 ±0.7A, 不让测速尖刺直接变成大电流。
+       v4 的关键还有**不要让总电流饱和**: 饱和后 iq=clamp(p+d+∫) 里阻尼项被
+       限幅吃掉 ⇒ 阻尼完全失去权限, 控制律退化成继电器 ⇒ 必然极限环
+       (日志: Tgt=0 时 Iqref 恒 ±1.80A 来回、vsp ±700、Pos 在 ±16° 之间荡)。
+       所以把 总限幅压到 1.6A、积分限幅压到 0.7A:
+         卡住时 p+∫ ≤ 0.66+0.7 = 1.36A > 起动阈值 ~1.15A ⇒ 起得来;
+         动起来时 p+d+∫ ≈ 0.66-0.7+0.7 = 0.66A < 阈值 ⇒ 自然减速停住。 */
+    err = foc->position_loop.pos_err_deg;
+    /* ★★ 2026-10-11r: 位置环用**可信速度**。50ms 净位移判定"没在动"时,
+       直接把速度当 0 —— 不是丢弃, 而是不去理会它:
+         ① 阻尼项 Kv×(v_cmd−v) 不再被 ±100eRPM 的假速度灌成 ±0.8A 真电流
+            (这电流正是把转子从齿槽里推出去、读数跳半个扇区、误差翻号、
+             再反向推的那台"发动机", 用户看到的就是"到目标后一直摆");
+         ② "|v|<40" 的温柔脱困区/到位撤力/积分门控立刻能成立 ⇒ 近目标
+            只剩被 0.8A 限幅的积分(0.8A < 破黏 1.15A) ⇒ 推不动 ⇒ 真的静。 */
+    /* ★★ 2026-10-11ab: 上面这条把 v 当 0 的做法近目标“过火”了 ——
+       实测(10-11aa 日志)转子从目标冲出去后以 **200~570eRPM** 倒滑
+       (ob/vp/vsp 三路一致、`mv=1`, 即真在动), 而 `v` 被当 0 ⇒
+         ① `|v|<40` 成立 ⇒ 温柔区 **把驱动清零** ⇒ 什么都不做，转子白滑 20~40°;
+         ② 后面分档限幅判不出”驱动/刹车“ ⇒ 驱动给了 2.5A(见文件末尾注释)。
+       改为: “200ms 内净跨过扇区(位置上确实在走) **且** 滤波速度超过齿槽能
+       擒住的上限(POS_CAPTURE_ERPM=150eRPM=225°/s)” ⇒ 认为真在动。
+       低速时不认(转子会被齿槽自己接住, 而且避免 10-11w 那种"把半个
+       扇区的抖动乘 Kv 变成方波电流"的病)。 */
+    {
+        uint8_t moving = ((foc->tick - foc->hall.edge_tick) < POS_EDGE_MOVE_TICKS)
+                             ? 1U : 0U;
+
+        v = (s_pos_flying || s_pos_move || moving) ? s_pos_erpm_filt : 0.0f;
+    }
+    /* ★★ 2026-10-11ah 符号校正(近目标极限环的"发动机"之一):
+       滤波速度(τ=12ms)**在换向瞬间**还带着旧方向的数值 —— 实测
+       `Tgt=180` 时 `vsp=+205eRPM` 而 `vp=-462eRPM`(转子明明在倒着走),
+       环路拿它去"刹车"就变成**顺着运动方向推** ⇒ 每换一次向就往振荡里
+       灌一次能量 ⇒ ±13° 永动。瞬时估计 `erpm_now`(10ms 位置差分/边沿,
+       上面已经和观测器做过同号仲裁)的方向是可靠的 ⇒ 只借它的**符号**,
+       幅值仍用滤波值(平滑), 这样既不带相位滞后也不会反向出错。 */
+    if (v != 0.0f && (v * erpm_now) < 0.0f) v = -v;
+
+    /* ★★ 2026-10-11aj “真在飞”(快判据, 见 POS_DIR_RUN_MIN) */
+    flying_fast = ((s_pos_dir_run >= POS_DIR_RUN_MIN) &&
+                   ((foc->tick - foc->hall.edge_tick) < POS_DIR_RUN_TICKS)) ? 1U : 0U;
+
+    /* ---- ② 轨迹心跳 ---- */
+    FOC_PosTrajHeartbeat(foc, err);
+
+    /* ---- ③ 子状态检测 ---- */
+    FOC_PosGateUpdate(foc, err);
+
+    /* ---- ④⑤ 出力决策(轨迹律 / 普通律 / 撤力) ---- */
+    iq_target = FOC_PosForceLaw(foc, err, v, flying_fast, pos_now_deg, dt_s, err_run);
+
+    /* ---- ⑥ 输出 ---- */
+    FOC_PosOutput(foc, iq_target);
 
     /* ★ 位置律计时结束(不含 FOC_UpdateCurrent) */
     {
@@ -4879,6 +5046,7 @@ void FOC_App_GetSnap(uint8_t mot, FOC_AppSnap_t *out)
     out->give        = s_priv[mi].pos_hop_give;
     out->block       = s_priv[mi].pos_blocked_hard;
     out->settle      = s_priv[mi].pos_settling;
+    out->pos_sub     = s_priv[mi].pos_sub;
     out->hop_cnt     = (uint16_t)s_priv[mi].pos_hop_cnt;
     out->timed_phase = s_priv[mi].tm_active ? s_priv[mi].tm_phase : 0U;
 
