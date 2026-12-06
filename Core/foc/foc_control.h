@@ -152,28 +152,29 @@ void  FOC_Control_StartPwmSmokeTest(FOC_Control_t *foc);
 void  FOC_Control_StartManualTest(FOC_Control_t *foc);
 void  FOC_Control_ManualAdjust(FOC_Control_t *foc, float dv, float dhz);
 
-/* ---- 只给日志/诊断用的读接口 ---- */
-uint8_t  FOC_Control_GetTimedPhase(void);   /* 0=无轨迹, 1..9=轨迹段号 */
-void     FOC_Control_GetTrajDiag(float *verr, float *iq_ff, float *iq_trim,
-                                 float *vobs);
-float    FOC_Control_GetPosIntegA(void);    /* 位置积分项(A) */
-float    FOC_Control_GetPosErpm(void);      /* 位置环用的速度(eRPM) */
-float    FOC_Control_GetVelPosErpm(void);   /* 位置差分测速(eRPM, 未融合) */
-float    FOC_Control_GetVelWinErpm(void);   /* 扇区窗口速度(eRPM) */
-uint8_t  FOC_Control_GetPosMove(void);      /* 1 = 判定为"在动" */
-uint16_t FOC_Control_GetPosJumpCnt(void);   /* 读数跳变计数 */
-uint8_t  FOC_Control_GetPosHoldFlag(void);  /* 1 = 到位死区(撤力) */
-uint8_t  FOC_Control_GetPosGiveFlag(void);  /* 1 = 爬行认输 */
-uint8_t  FOC_Control_GetPosBlockFlag(void); /* 1 = 机构推不动 */
-uint8_t  FOC_Control_GetPosSettleFlag(void);/* 1 = 近目标松手静默中 */
-uint16_t FOC_Control_GetPosHopCnt(void);    /* 本轮连续推不动次数 */
+/* ---- 只给日志/诊断用的读接口 ----
+   ★ 双电机: 这些量是"每台电机一份"的, 所以都要传电机索引 0/1。 */
+uint8_t  FOC_Control_GetTimedPhase(uint8_t motor);   /* 0=无轨迹, 1..9=轨迹段号 */
+void     FOC_Control_GetTrajDiag(uint8_t motor, float *verr, float *iq_ff,
+                                 float *iq_trim, float *vobs);
+float    FOC_Control_GetPosIntegA(uint8_t motor);    /* 位置积分项(A) */
+float    FOC_Control_GetPosErpm(uint8_t motor);      /* 位置环用的速度(eRPM) */
+float    FOC_Control_GetVelPosErpm(uint8_t motor);   /* 位置差分测速(eRPM, 未融合) */
+float    FOC_Control_GetVelWinErpm(uint8_t motor);   /* 扇区窗口速度(eRPM) */
+uint8_t  FOC_Control_GetPosMove(uint8_t motor);      /* 1 = 判定为"在动" */
+uint16_t FOC_Control_GetPosJumpCnt(uint8_t motor);   /* 读数跳变计数 */
+uint8_t  FOC_Control_GetPosHoldFlag(uint8_t motor);  /* 1 = 到位死区(撤力) */
+uint8_t  FOC_Control_GetPosGiveFlag(uint8_t motor);  /* 1 = 爬行认输 */
+uint8_t  FOC_Control_GetPosBlockFlag(uint8_t motor); /* 1 = 机构推不动 */
+uint8_t  FOC_Control_GetPosSettleFlag(uint8_t motor);/* 1 = 近目标松手静默中 */
+uint16_t FOC_Control_GetPosHopCnt(uint8_t motor);    /* 本轮连续推不动次数 */
 
 /* ---- ★ 2026-10-24 到位静音(PWM 关断) ----
    到位且零电流持续 150ms 后关断三相输出, 用来判定静止啸叫是否来自 PWM 载波。
-   en=0 即完全回到原行为。运行期用大写 'A' 切换。 */
-void     FOC_Control_SetPwmIdleOff(uint8_t en);
-uint8_t  FOC_Control_GetPwmIdleOff(void);       /* 1 = 功能开启 */
-uint8_t  FOC_Control_GetPwmIdleOffActive(void); /* 1 = 当前已关断 */
+   en=0 即完全回到原行为。运行期用大写 'A' 切换(只作用于当前选中的电机)。 */
+void     FOC_Control_SetPwmIdleOff(uint8_t motor, uint8_t en);
+uint8_t  FOC_Control_GetPwmIdleOff(uint8_t motor);       /* 1 = 功能开启 */
+uint8_t  FOC_Control_GetPwmIdleOffActive(uint8_t motor); /* 1 = 当前已关断 */
 
 /* ---- ★ 2026-10-24 一拍拆分计时(DWT 周期数) ----
    目的: 把 20kHz 中断里最坏那一拍(实测 41~43us)拆成三块, 再决定削谁。
@@ -189,11 +190,11 @@ typedef struct {
     uint32_t cur_avg, cur_max, cur_n;
 } FOC_SplitProf_t;
 
-void     FOC_Control_TakeSplitProf(FOC_SplitProf_t *out);
+void     FOC_Control_TakeSplitProf(uint8_t motor, FOC_SplitProf_t *out);
 
 /* ★ 2026-10-24: 取走到位静音事件(读即清)。返回 0=无 1=idle-off 2=idle-on。
    中断里不再直接打日志, 改由主循环调本函数打印。 */
-uint8_t  FOC_Control_TakePwmEvent(int32_t *pos_mdeg, int32_t *err_mdeg);
+uint8_t  FOC_Control_TakePwmEvent(uint8_t motor, int32_t *pos_mdeg, int32_t *err_mdeg);
 
 #ifdef __cplusplus
 }

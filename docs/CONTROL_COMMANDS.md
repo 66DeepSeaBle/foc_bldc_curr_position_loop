@@ -1,7 +1,7 @@
 # 调试控制命令手册
 
 > 本文记录**所有运行期可用的控制命令**。命令是从 **SEGGER RTT 终端**读的，
-> 不是串口（串口 USART2 只用于 VOFA 波形输出）。
+> 不是串口（串口 USART1 只用于 VOFA 波形输出）。
 >
 > 代码位置：`Core/app/app.c` 的 `App_PollKeys()` / `App_FeedCommand()` / `App_HandleKey()`。
 
@@ -12,18 +12,22 @@
 ### 0.1 连接方式
 
 1. J-Link 接上板子，打开 **J-Link RTT Viewer**
-2. `Connection to J-Link` → 选芯片 **STM32G431RB**
+2. `Connection to J-Link` → 选芯片 **STM32G474RB**
 3. 关键一步：**`RTT Control Block` 选 Auto Detection**（或手填 `_SEGGER_RTT`）
 4. **`Input` → `Send on Enter` 要勾上**（否则 `t180 d2` 这种命令发不出去）
 5. 打开后应该看到开机横幅：
 
 ```
-===== FOC Control System =====
-MCU: STM32G431RBT6, 170MHz
-PWM: 20kHz Center-Aligned, control loop: 20kHz
-[FW] build 2026-11-02 cal30 20k A2g-W2      ← ★ 判断烧的是哪一版只看这一行
+===== FOC Control System (dual motor) =====
+MCU: STM32G474RBT3, 170MHz
+PWM: 20kHz Center-Aligned, control loop: 20kHz, motors=2
+[FW] build 2026-12-06 G474 dual-motor      ← ★ 判断烧的是哪一版只看这一行
 [FW] sensor=hall
+[FW] M1=TIM1/ADC1+2/OPAMP1-3/HALL PA15,PB3,PA9 | M2=TIM8/ADC5+4/OPAMP4-6/HALL PA0,PC12,PA2
 ```
+
+> ★ **双电机**：命令作用于"当前选中的电机"。开机默认 M1；按 **`x`** 在 M1/M2 之间切换，
+> 切换后所有单键命令、`[MAIN]`/`[ADCR]` 日志前缀、VOFA 波形都跟着换。
 
 ### 0.2 两条铁律
 
@@ -37,10 +41,13 @@ PWM: 20kHz Center-Aligned, control loop: 20kHz
 每按一个键都会回显一行：
 
 ```
-[KEY] '0' (0x30) st=5 flt=0
+[KEY] '0' (0x30) M1 st=5 flt=0
 ```
 
-`st` = 当前状态机状态（见第 8 节），`flt` = 故障标志。
+`st` = 当前状态机状态（见第 8 节），`flt` = 故障标志，`M1/M2` = 命令作用在哪台电机。
+
+> ★ **双电机选择**：`x` 在 M1/M2 之间切换。下面所有按键、`[MAIN]`/`[ADCR]` 日志、
+> VOFA 波形都只作用于"当前选中的电机"。
 
 ---
 
@@ -425,7 +432,7 @@ idle=43%                                       ; rttdrop=0 rttbad=0
 | 项 | 值 |
 |---|---|
 | 协议 | **FireWater**（文本，一行 ASCII，逗号分隔，`\r\n` 结尾） |
-| 串口 | STM32 的 **USART2**（PB3=TX / PB4=RX） |
+| 串口 | STM32 的 **USART1**（PB6=TX / PB7=RX） |
 | 波特率 | **921600**，8/N/1 |
 | 帧率 | 1 kHz |
 | 通道数 | 5 |

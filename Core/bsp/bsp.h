@@ -7,46 +7,51 @@
   *  上层(app.c / sensor_*.c / 算法)只调这些函数, 不认识 stm32g4xx_hal.h,
   *  也不认识 TIM1->CCR / ADC1->DR 这种寄存器名。
   *
-  *  换芯片(GD32 等)时: 新建 bsp_gd32.c 实现本文件里的所有函数,
-  *  board_config.h 里把 CFG_PLATFORM 改掉, 其余代码零改动。
+  *  ★ 双电机: 所有和"某一个电机"相关的接口都多一个 mot 参数:
+  *      BSP_MOTOR_A(0) = TIM1 / ADC1+ADC2 / OPAMP1..3 / 霍尔 TIM2
+  *      BSP_MOTOR_B(1) = TIM8 / ADC5+ADC4 / OPAMP4..6 / 霍尔 TIM5
+  *    公共资源(母线电压 / 串口 / 1kHz 节拍 / 日志)不带参数。
   *
-  ******************************************************************************
-  */
+  ****************************************************************************** */
 #ifndef __BSP_H__
 #define __BSP_H__
 
 #include "board_config.h"
+
+#define BSP_MOTOR_A   0U
+#define BSP_MOTOR_B   1U
+#define BSP_MOTOR_NUM CFG_MOTOR_NUM
 
 /* ==========================================================================
  * 初始化
  * ========================================================================== */
 
 /* 时钟 + GPIO + ADC + TIM + OPAMP + UART + 调试输出通道的初始化。
-   只做"配置", 不启动 PWM/ADC 采样(那是 BSP_PWM_Start / BSP_ADC_StartCurrentSampling)。 */
+   只做"配置", 不启动 PWM/ADC 采样。 */
 void     BSP_Init(void);
 
 /* ==========================================================================
  * 功率级(PWM)
  * ========================================================================== */
-void     BSP_PWM_Start(void);                                   /* 启动互补 PWM 输出 */
-void     BSP_PWM_SetDuty3(float du, float dv, float dw);        /* 0..1, 内部钳位 */
-void     BSP_PWM_Off(void);                                     /* 关断三相输出 */
+void     BSP_PWM_Start(uint8_t mot);                            /* 启动互补 PWM 输出 */
+void     BSP_PWM_SetDuty3(uint8_t mot, float du, float dv, float dw); /* 0..1, 内部钳位 */
+void     BSP_PWM_Off(uint8_t mot);                              /* 关断三相输出 */
 
 /* ==========================================================================
  * 采样
  * ========================================================================== */
-void     BSP_ADC_StartCurrentSampling(void);                    /* 启动注入通道中断采样(20kHz) */
-void     BSP_Analog_Start(void);                                /* 启动三相电流运放前端(OPAMP) */
-void     BSP_ADC_GetCurrentRaw(uint16_t *u, uint16_t *v, uint16_t *w); /* 相电流 ADC 原始码 */
+void     BSP_ADC_StartCurrentSampling(uint8_t mot);             /* 启动注入通道中断采样(20kHz) */
+void     BSP_Analog_Start(uint8_t mot);                         /* 启动该电机的三相电流运放前端 */
+void     BSP_ADC_GetCurrentRaw(uint8_t mot, uint16_t *u, uint16_t *v, uint16_t *w);
 float    BSP_ADC_ReadVbusVolts(void);                           /* 母线电压(V), <0 = 超时/失败 */
 uint16_t BSP_ADC_GetVbusRaw(void);                              /* 母线 ADC 原始码 */
 
 /* ==========================================================================
  * 数字霍尔引脚
  * ========================================================================== */
-/* 读三路霍尔电平并合成扇区: 返回 1..6(正常), 0/7 = 非法(接线/未上电)。
+/* 读该电机三路霍尔电平并合成扇区: 返回 1..6(正常), 0/7 = 非法(接线/未上电)。
    u/v/w 可为 NULL。 */
-uint8_t  BSP_Hall_ReadSector(uint8_t *u, uint8_t *v, uint8_t *w);
+uint8_t  BSP_Hall_ReadSector(uint8_t mot, uint8_t *u, uint8_t *v, uint8_t *w);
 
 /* ==========================================================================
  * 时间
@@ -63,7 +68,7 @@ uint8_t  BSP_UART_TxAsync(const uint8_t *buf, uint16_t len);    /* 1 = 已交给
 /* ==========================================================================
  * 定时任务
  * ========================================================================== */
-uint8_t  BSP_WaveTimer_Start(void);   /* 启动波形节拍定时器(TIM6, 1kHz */
+uint8_t  BSP_WaveTimer_Start(void);   /* 启动波形节拍定时器(TIM6, 1kHz) */
 
 /* ==========================================================================
  * 中断负载率测量(DWT 周期计数器 = CPU 周期)
@@ -74,6 +79,8 @@ uint8_t  BSP_WaveTimer_Start(void);   /* 启动波形节拍定时器(TIM6, 1kHz 
  *      把差值交给 BSP_Prof_RecordIsr() / BSP_Prof_RecordWave();
  *   3) 主循环里定期 BSP_Prof_Take() 取一次(读并清零, 开新窗口)。
  * 所有周期数都是 HCLK 周期(170MHz ⇒ 1us = 170 周期)。
+ * ★ 双电机: 两个电机的控制中断都记进同一个窗口, 所以 [PROF] 的 load
+ *   是两台电机的总和。
  * ========================================================================== */
 typedef struct {
     uint32_t isr_cycles;   /* 本窗口 20kHz 控制环中断里的总周期数 */

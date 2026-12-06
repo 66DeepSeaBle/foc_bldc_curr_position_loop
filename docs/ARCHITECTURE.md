@@ -9,8 +9,9 @@
 
 | 项 | 值 |
 |---|---|
-| 目标芯片 | STM32G431RBT6，170 MHz（HSE 8 MHz → PLL N=85/P=2） |
-| 控制频率 | **20 kHz**（= PWM 频率，中心对齐 TIM1） |
+| 目标芯片 | STM32G474RBT3，170 MHz（HSE 8 MHz → PLL N=85/P=2），**双电机 FOC** |
+| 控制频率 | **20 kHz**（= PWM 频率，中心对齐：电机 A = TIM1，电机 B = TIM8） |
+| 电机通道 | A: TIM1/ADC1+2/OPAMP1(U1)+2(V1)/霍尔 TIM2；B: TIM8/ADC4+5/OPAMP6(V2)+5(W2)/霍尔 TIM5 |
 | 位置律频率 | **10 kHz**（`POS_LAW_DIV = 2`，见 6.3） |
 | 位置反馈 | 3 路数字霍尔，6 扇区，4 对极 ⇒ 1 扇区 = **15.467° 机械** |
 | 电流采样 | 0.01 Ω 采样电阻 + 内部 PGA ×8 ⇒ **0.080 V/A ⇒ 10.07 mA/LSB** |
@@ -19,8 +20,8 @@
 | 产物 | `_archive/builds/BldcClamp.hex`（版本台账见 `_archive/builds/README.md`） |
 
 **一句话概括**：这是一个"ADC 注入中断里跑完整 FOC，主循环只做按键和日志"的裸机程序。
-唯一的实时路径是 `TIM1 → ADC 注入 → HAL 回调 → App_OnCurrentSample() → FOC_Control_Run()`，
-其余一切都是它的旁观者。
+两台电机各有一条实时路径：`TIM1/TIM8 → ADC 注入 → HAL 回调 → App_OnCurrentSample(m) → FOC_Control_Run()`，
+其余一切都是它们的旁观者。
 
 ---
 
@@ -88,7 +89,7 @@
 | 1 | `app.c:31,631,978` | `#include "SEGGER_RTT.h"` + `SEGGER_RTT_GetKey()` | 换平台必须改 `app.c` | 抽成 `BSP_Debug_GetKey()` |
 | 2 | `app.h:10`、`vofa.h:30` | `#include "main.h"` | `main.h` 会引入 `stm32g4xx_hal.h` ⇒ 上层间接依赖具体芯片 | 改成 `<stdint.h>`（`uint8_t` 够用） |
 | 3 | `foc_control.c:1840…` 共 10 处 | `DWT->CYCCNT` | DWT 是 **Cortex-M 内核**通用外设，非 STM32G4 专有，但仍是"寄存器级"，且未走 BSP | 抽成 `BSP_Prof_Cycles()` |
-| 4 | `board_config.h` | 直接写 `htim1` / `huart2` / `USART2` / `GPIOB` / `GPIO_PIN_3`，并 include `main.h` | 该文件本身就是**平台相关**的，不能当"纯配置"跨平台复用 | 换芯片时改这一个文件 + 新写 `bsp_xxx.c` |
+| 4 | `board_config.h` | 直接写 `htim1` / `htim8` / `huart1` / `USART1` / `GPIOB` / `GPIO_PIN_6`，并 include `main.h` | 该文件本身就是**平台相关**的，不能当"纯配置"跨平台复用 | 换芯片时改这一个文件 + 新写 `bsp_xxx.c` |
 
 > **结论**：分层是真实的、不是摆设。前 3 条加起来约 15 行代码，属于"清尾"工作，
 > 不影响现在的可维护性；第 4 条是设计意图（配置文件允许平台相关）。
@@ -128,30 +129,44 @@
 ### 3.1 20 kHz —— 唯一实时路径
 
 ```
-TIM1（中心对齐，ARR=4249）
-   │  计数器下降经过 CCR4 = 98.85% × ARR
-   ▼
-OC4REF 上升沿 ──► TIM1 TRGO (TIM_TRGO_OC4REF)
-   │              （此刻三相下管全通，分流电阻上都有电流）
-   ├──────────────► ADC1 注入组：rank1 = U (CH3)，rank2 = W (CH12)
-   └──────────────► ADC2 注入组：rank1 = V (CH3)
-                       │
-                       ▼  ADC2 转换完成
-        HAL_ADCEx_InjectedConvCpltCallback(hadc2)      [bsp_stm32g4.c:586]
-          ├─ 读 ADC1 rank1/rank2 → s_adc_iu_raw / s_adc_iw_raw  ← ADC1 先完成
-          ├─ 读 ADC2 rank1       → s_adc_iv_raw
-          ├─ DWT 打点 t0
-          └─ App_OnCurrentSample()                       [app.c:808]
-               ├─ BSP_ADC_GetCurrentRaw(&ru,&rv,&rw)
-               ├─ 换安培：iu = (ru − off_u) × s_i_k，iv 同理
-               ├─ current.w = −(iu + iv)        ← 强制三相和 = 0
-               ├─ g_sensor.Poll(&g_foc)          → Hall_Poll → AngleObserver_PollHall
-               └─ FOC_Control_Run(&g_foc, 1/20000)
+电机 A: TIM1（中心对齐，ARR=4249）        电机 B: TIM8（同参数）
+   │  计数器下降经过 CCR4 = 98.85% × ARR      │
+   ▼                                          ▼
+OC4REF 上升沿 ──► TIM1 TRGO                OC4REF 上升沿 ──► TIM8 TRGO
+   │              （此刻三相下管全通）        │
+   ├────────► ADC1 注入 rank1 = OPAMP1 = U1  ├────────► ADC4 注入 rank1 = OPAMP6 = V2
+   └────────► ADC2 注入 rank1 = OPAMP2 = V1  └────────► ADC5 注入 rank1 = OPAMP4（时序占位）
+                      rank2 = OPAMP3（占位）              rank2 = OPAMP5 = W2
+                       │                                          │
+                       ▼ ADC2 完成(2 个 rank 最慢)                ▼ ADC5 完成(2 个 rank 最慢)
+        HAL_ADCEx_InjectedConvCpltCallback(hadc2)   HAL_ADCEx_InjectedConvCpltCallback(hadc5)
+          ├─ 读 ADC1 rank1 → iu_raw                  ├─ 读 ADC4 rank1 → iv_raw
+          ├─ 读 ADC2 rank1 → iv_raw                  ├─ 读 ADC5 rank2 → iw_raw
+          ├─ DWT 打点 t0                             ├─ DWT 打点 t0
+          └─ App_OnCurrentSample(BSP_MOTOR_A)        └─ App_OnCurrentSample(BSP_MOTOR_B)
+               ├─ BSP_ADC_GetCurrentRaw(m,&ru,&rv,&rw)
+               ├─ 换安培：iu = (ru − off_u) × s_i_k，iv / iw 同理
+               ├─ 缺的那相用基尔霍夫补齐（按 CFG_MEAS_PHASES_x）
+               │    A 测 U/V ⇒ iw = −(iu+iv)      B 测 V/W ⇒ iu = −(iv+iw)
+               ├─ g_sensor.Poll(&g_foc_inst[m])  → Hall_Poll → AngleObserver_PollHall
+               └─ FOC_Control_Run(&g_foc_inst[m], 1/20000)
                     ├─ 过流检查（开通消隐 100 ms + 连续 4 次去抖）
                     ├─ foc->tick++
                     └─ switch(state) → FOC_DoIdle / Align / Startup / …
              ← DWT 打点，交给 BSP_Prof_RecordIsr()
 ```
+
+> **为什么两台电机测的不是同一组相？** 原理图上 6 路前端是
+> U1=OPAMP1 / V1=OPAMP2 / W1=OPAMP4 / U2=OPAMP3 / V2=OPAMP6 / W2=OPAMP5。
+> 一个 ADC 只能选一个注入触发源（TIM1 或 TIM8），而 OPAMP3(U2) 只挂在 ADC2/ADC3
+> （ADC2 被电机 A 占用）、OPAMP4(W1) 只挂在 ADC5（分给电机 B）。
+> 所以 A 只能测 U/V、B 只能测 V/W，各缺一相，都用基尔霍夫推出 —— 与原来"W 推出"
+> 等价。ADC2/ADC5 的第 2 个 rank 只是**时序占位**（采样另一台电机不用的那相，
+> 数值丢弃），用来保证跑控制环时另一片 ADC 的结果一定已经就绪。
+
+> ★ 双电机改造要点：控制律的**每电机私有状态**(轨迹/爬行/到位静音/诊断计数…)
+> 已按电机索引存进 `s_priv[CFG_MOTOR_NUM]`，函数入口用 `mi = foc->config.motor_id`
+> 取到本电机那一份；力矩档/速度档仍然两台共用。
 
 > ⚠ **`App_OnCurrentSample()` 里不要打任何日志**。`log.h` 已经做了"中断里只写环形队列"
 > 的兜底，但仍建议保持这条路径干净。
@@ -163,7 +178,7 @@ TIM6 更新中断 → HAL_TIM_PeriodElapsedCallback      [bsp_stm32g4.c]
    → App_OnWaveTick()                              [app.c]
       → VOFA_Send5(ch0..ch4)  → VOFA_Send()        [vofa.c]
          → 整数格式化进 s_frame[]
-         → BSP_UART_TxAsync() → USART2 + DMA1_Channel1
+         → BSP_UART_TxAsync() → USART1 + DMA1_Channel1
 ```
 
 **非阻塞**：上一帧没发完直接丢弃（`VOFA_GetDropCount()` 计数），绝不等待。
@@ -194,7 +209,7 @@ while (1) App_Loop()                               [app.c:1162]
 ③ 电流环 CurrentLoop_Update() → vd/vq        （单位：占空比量，不是伏特！）
 ④ 逆Park vα/vβ = f(vd, vq, θ)
 ⑤ SVPWM  vα/vβ → 三相占空比 du/dv/dw（含死区补偿 dt_comp_duty）
-⑥ 下发   PWM_Output_Apply() → BSP_PWM_SetDuty3() → TIM1->CCR1..3
+⑥ 下发   PWM_Output_Apply() → BSP_PWM_SetDuty3(motor) → TIM1/TIM8->CCR1..3
 ```
 
 ### 4.1 单位约定（最容易搞混的地方）
@@ -382,7 +397,7 @@ extern const Sensor_Driver_t g_sensor;   /* 由 CFG_SENSOR_TYPE 编译期二选�
 | 日志级别 | `Core/Inc/log.h` 的 `LOG_MIN_LEVEL` | INFO 默认编译掉 |
 | 轨迹/前馈/破黏/到位静音等调参量 | `foc_control.c` **顶部 `POS_TM_*` / `PWM_IDLE_OFF_*` 宏区** | 这是调参主战场 |
 | 力矩档 / 速度档默认值 | `Core/foc/foc_app.h` 的 `FOC_APP_*` | 运行期也能用 `[` `]` `{` `}` 调 |
-| 控制/PWM 频率 | `foc_types.h` 的 `FOC_CTRL_HZ` **+** `tim.c` 的 `htim1.Init.Period` | 两处必须同步，公式见 7.3 注释 |
+| 控制/PWM 频率 | `foc_types.h` 的 `FOC_CTRL_HZ` **+** `tim.c` 的 `TIM_PWM_ARR` | 两处必须同步，公式见 7.3 注释 |
 | VOFA 通道内容 | `app.c` 的 `App_OnWaveTick()` | 只影响显示 |
 
 ---
@@ -404,13 +419,21 @@ extern const Sensor_Driver_t g_sensor;   /* 由 CFG_SENSOR_TYPE 编译期二选�
 
 ### 9.3 换电机
 
-只改 `board_config.h` 第 8 节：`CFG_MOTOR_POLE_PAIRS` / `CFG_MOTOR_RS_OHM` /
+只改 `board_config.h` 第 9 节：`CFG_MOTOR_POLE_PAIRS` / `CFG_MOTOR_RS_OHM` /
 `CFG_SHUNT_R_OHM` / `CFG_OPAMP_GAIN` / `CFG_CURRENT_SIGN` / `CFG_VBUS_DIVIDER`。
 然后重新做零电流标定与 `ALIGN`。
 
+> **电流反馈相序反了怎么办**：现象是"一给命令就猛震一下 + 过流 `0x0001`"，
+> 日志里 `[FAULT] iu≈0 / iv=−I / iw=+I`（纯 −β 矢量）。这是电流反馈指错了相，
+> 把电流环变成了正反馈。改 [board_config.h 第 6 节](../Core/bsp/board_config.h) 的
+> `CFG_ADC_x_HANDLE_*` / `CFG_MEAS_PHASES_x`，按原理图把 OPAMPx 对到正确的相：
+> `OPAMP1=U1、OPAMP2=V1、OPAMP4=W1、OPAMP3=U2、OPAMP6=V2、OPAMP5=W2`。
+> 已验证：M2 早期用 OPAMP4/5/6 当 U2/V2/W2（其实是 W1/W2/V2），U 那一路读到的是
+> 停转的 M1 的电流（≈0），于是 β 轴反号 → 电流环正反馈 → 报过流。
+
 ### 9.4 改 PWM 频率
 
-`foc_types.h: FOC_CTRL_HZ` + `tim.c: htim1.Init.Period = 170e6/(2·f) − 1`。
+`foc_types.h: FOC_CTRL_HZ` + `tim.c: TIM_PWM_ARR = 170e6/(2·f) − 1`。
 两处必须同步；`CCR4` 会自动跟着 `ARR` 走（已修）。改完核对 `[PROF]` 里的 `load=`。
 
 ---

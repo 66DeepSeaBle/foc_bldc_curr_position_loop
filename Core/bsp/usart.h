@@ -32,15 +32,15 @@ extern "C" {
 
 /* USER CODE END Includes */
 
-/* USART2(PB3/PB4)：直连USB转TTL模块，用于VOFA波形输出/调试打印 */
-extern UART_HandleTypeDef huart2;
-extern DMA_HandleTypeDef hdma_usart2_tx;
+/* 调试串口(VOFA 波形 + 日志): USART1 = PB6(TX)/PB7(RX), TX 走 DMA1_Channel1 */
+extern UART_HandleTypeDef huart1;
+extern DMA_HandleTypeDef hdma_usart1_tx;
 
 /* USER CODE BEGIN Private defines */
 
 /* USER CODE END Private defines */
 
-void MX_USART2_UART_Init(void);
+void MX_USART1_UART_Init(void);
 
 /* USER CODE BEGIN Prototypes */
 
@@ -51,4 +51,3 @@ void MX_USART2_UART_Init(void);
 #endif
 
 #endif /* __USART_H__ */
-

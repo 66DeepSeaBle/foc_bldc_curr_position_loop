@@ -57,11 +57,11 @@
 /* External variables --------------------------------------------------------*/
 extern ADC_HandleTypeDef hadc1;
 extern ADC_HandleTypeDef hadc2;
-extern TIM_HandleTypeDef htim1;
+extern ADC_HandleTypeDef hadc4;
+extern ADC_HandleTypeDef hadc5;
 extern TIM_HandleTypeDef htim6;
-extern TIM_HandleTypeDef htim3;
-extern DMA_HandleTypeDef hdma_usart2_tx;
-extern UART_HandleTypeDef huart2;
+extern DMA_HandleTypeDef hdma_usart1_tx;
+extern UART_HandleTypeDef huart1;
 /* USER CODE BEGIN EV */
 
 /* USER CODE END EV */
@@ -201,18 +201,18 @@ void SysTick_Handler(void)
 /* STM32G4xx Peripheral Interrupt Handlers                                    */
 /* Add here the Interrupt Handlers for the used peripherals.                  */
 /* For the available peripheral interrupt handler names,                      */
-/* please refer to the startup file (startup_stm32g4xx.s).                    */
+/* please refer to the startup file (startup_stm32g474xx.s).                  */
 /******************************************************************************/
 
 /**
-  * @brief This function handles DMA1 channel1 global interrupt (USART2 TX).
+  * @brief This function handles DMA1 channel1 global interrupt (USART1 TX).
   */
 void DMA1_Channel1_IRQHandler(void)
 {
   /* USER CODE BEGIN DMA1_Channel1_IRQn 0 */
 
   /* USER CODE END DMA1_Channel1_IRQn 0 */
-  HAL_DMA_IRQHandler(&hdma_usart2_tx);
+  HAL_DMA_IRQHandler(&hdma_usart1_tx);
   /* USER CODE BEGIN DMA1_Channel1_IRQn 1 */
 
   /* USER CODE END DMA1_Channel1_IRQn 1 */
@@ -220,6 +220,8 @@ void DMA1_Channel1_IRQHandler(void)
 
 /**
   * @brief This function handles ADC1 and ADC2 global interrupt.
+  * @note  电机 A: ADC1(rank1=U) 先完成, ADC2(rank1=V, rank2=W) 后完成;
+  *        控制环在 ADC2 的回调里跑(见 bsp_stm32g4.c)。
   */
 void ADC1_2_IRQHandler(void)
 {
@@ -234,33 +236,22 @@ void ADC1_2_IRQHandler(void)
 }
 
 /**
-  * @brief This function handles EXTI line[9:5] interrupts.
+  * @brief This function handles ADC4 global interrupt.
+  * @note  电机 B: ADC4 注入 rank1 = OPAMP6(W 相)。
   */
-void EXTI9_5_IRQHandler(void)
+void ADC4_IRQHandler(void)
 {
-  /* USER CODE BEGIN EXTI9_5_IRQn 0 */
-
-  /* USER CODE END EXTI9_5_IRQn 0 */
-  HAL_GPIO_EXTI_IRQHandler(HALL_U_Pin);
-  HAL_GPIO_EXTI_IRQHandler(HALL_V_Pin);
-  HAL_GPIO_EXTI_IRQHandler(HALL_W_Pin);
-  /* USER CODE BEGIN EXTI9_5_IRQn 1 */
-
-  /* USER CODE END EXTI9_5_IRQn 1 */
+  HAL_ADC_IRQHandler(&hadc4);
 }
 
 /**
-  * @brief This function handles TIM1 update interrupt and TIM16 global interrupt.
+  * @brief This function handles ADC5 global interrupt.
+  * @note  电机 B: ADC5 注入 rank1/2 = OPAMP4(U) / OPAMP5(V);
+  *        两路到齐 ⇒ 在该回调里跑电机 B 的 20kHz 控制环。
   */
-void TIM1_UP_TIM16_IRQHandler(void)
+void ADC5_IRQHandler(void)
 {
-  /* USER CODE BEGIN TIM1_UP_TIM16_IRQn 0 */
-
-  /* USER CODE END TIM1_UP_TIM16_IRQn 0 */
-  HAL_TIM_IRQHandler(&htim1);
-  /* USER CODE BEGIN TIM1_UP_TIM16_IRQn 1 */
-
-  /* USER CODE END TIM1_UP_TIM16_IRQn 1 */
+  HAL_ADC_IRQHandler(&hadc5);
 }
 
 /**
@@ -279,29 +270,19 @@ void TIM6_DAC_IRQHandler(void)
 }
 
 /**
-  * @brief This function handles TIM3 global interrupt.
-  * @note  TIM3专用于霍尔边沿高精度时间戳(用户主导设计，输入捕获)，
-  *        跟原有EXTI触发的FOC_HallEdge()并存，见 tim.c MX_TIM3_Init()说明。
-  */
-void TIM3_IRQHandler(void)
-{
-  HAL_TIM_IRQHandler(&htim3);
-}
-
-/**
-  * @brief This function handles USART2 global interrupt.
+  * @brief This function handles USART1 global interrupt.
   * @note  DMA发送完最后一个字节后靠这个中断的TC(发送完成)标志把
-  *        huart2的状态收尾成READY，没有它DMA方式的VOFA输出发一帧就卡死。
+  *        huart1的状态收尾成READY，没有它DMA方式的VOFA输出发一帧就卡死。
   */
-void USART2_IRQHandler(void)
+void USART1_IRQHandler(void)
 {
-  /* USER CODE BEGIN USART2_IRQn 0 */
+  /* USER CODE BEGIN USART1_IRQn 0 */
 
-  /* USER CODE END USART2_IRQn 0 */
-  HAL_UART_IRQHandler(&huart2);
-  /* USER CODE BEGIN USART2_IRQn 1 */
+  /* USER CODE END USART1_IRQn 0 */
+  HAL_UART_IRQHandler(&huart1);
+  /* USER CODE BEGIN USART1_IRQn 1 */
 
-  /* USER CODE END USART2_IRQn 1 */
+  /* USER CODE END USART1_IRQn 1 */
 }
 
 /* USER CODE BEGIN 1 */

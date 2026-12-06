@@ -118,7 +118,7 @@ float   FOC_App_GetIqLimitKick(void);
    drive    : 当时派生的驱动侧上限(=0.68×band) 单位 0.001A
    ★ 判据: 若 max_iq ≈ drive 且 max_tv 很大 ⇒ 驱动侧**权限不够**;
            若 max_iq 明显小于 drive    ⇒ 不是权限问题, 是没撞上深齿槽。 */
-uint8_t FOC_App_TakeMoveStats(int32_t *max_tv_mdeg, int32_t *max_iq_ma,
+uint8_t FOC_App_TakeMoveStats(uint8_t motor, int32_t *max_tv_mdeg, int32_t *max_iq_ma,
                               int32_t *band_ma, int32_t *drive_ma);
 
 /* 移动命令。

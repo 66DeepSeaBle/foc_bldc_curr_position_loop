@@ -10,6 +10,249 @@
 #include "log.h"
 #include "board_config.h"   /* 仅为拿 CMSIS 的 DWT(CYCCNT) 做分段计时(2026-10-24) */
 #include <math.h>
+#include <string.h>
+
+/* ==========================================================================
+ * ★ 双电机: 每台电机独立的控制内部状态
+ * --------------------------------------------------------------------------
+ * 下面这些量原来都是文件级 static(单电机时代只有一份)。现在按电机索引分开存,
+ * 用宏 s_xxx → (s_priv[mi].xxx) 保持原有算法代码一字不改:
+ * 每个用到它们的函数在入口处取  mi = foc->config.motor_id  (或 API 的 motor 参数)。
+ * 不放进这里的是两台电机共享的东西:
+ *   · 力矩档/速度档等 7 个 cap(foc_app.h 的公开调参, 两台电机统一)
+ *   · s_tm_exp 摩擦前馈查表(只读常量表, 上电初始化一次)
+ * ========================================================================== */
+typedef struct {
+    uint32_t  ang_cyc_cnt;
+    uint32_t  ang_cyc_max;
+    uint32_t  ang_cyc_sum;
+    uint32_t  cur_cyc_cnt;
+    uint32_t  cur_cyc_max;
+    uint32_t  cur_cyc_sum;
+    float     cur_dt_s;
+    float     erpm_filt;
+    uint32_t  law_cyc_cnt;
+    uint32_t  law_cyc_max;
+    uint32_t  law_cyc_sum;
+    uint8_t   law_div;
+    uint32_t  law_t0;
+    uint32_t  man_oc_cnt;
+    uint8_t   oc_cnt;
+    float     pos_a_cmd;
+    uint32_t  pos_allow_tick;
+    uint32_t  pos_arm_tick;
+    uint32_t  pos_block_tick;
+    uint8_t   pos_blocked_hard;
+    uint8_t   pos_blocked_logged;
+    uint32_t  pos_brake_end;
+    int8_t    pos_dir_last;
+    uint16_t  pos_dir_run;
+    uint32_t  pos_edge_seen;
+    float     pos_erpm_filt;
+    float     pos_err_allow;
+    uint32_t  pos_err_flip_tick;
+    uint32_t  pos_err_run_tick;
+    int8_t    pos_err_sign;
+    uint8_t   pos_esc_stalled;
+    uint32_t  pos_fast_cnt;
+    uint8_t   pos_fly_cnt;
+    uint8_t   pos_flying;
+    uint32_t  pos_freeze_t0;
+    uint32_t  pos_freeze_tick;
+    uint8_t   pos_frozen;
+    uint8_t   pos_hold;
+    uint32_t  pos_hold_in_tick;
+    uint8_t   pos_hop_cnt;
+    uint8_t   pos_hop_give;
+    float     pos_integ;
+    float     pos_iq_prev;
+    uint16_t  pos_jump_cnt;
+    uint16_t  pos_jump_seen;
+    uint16_t  pos_kick_cnt;
+    uint32_t  pos_kick_edge_tick;
+    uint32_t  pos_kick_end_tick;
+    uint8_t   pos_kick_fail;
+    uint32_t  pos_kick_next_tick;
+    uint8_t   pos_move;
+    int32_t   pos_sect_prev;
+    uint32_t  pos_sect_tick;
+    uint32_t  pos_settle_etick;
+    uint32_t  pos_settle_tick;
+    uint8_t   pos_settling;
+    int8_t    pos_soft_dir;
+    uint32_t  pos_soft_end_tick;
+    uint32_t  pos_soft_etick0;
+    uint8_t   pos_soft_on;
+    int32_t   pos_soft_sect0;
+    float     pos_soft_start_deg;
+    uint32_t  pos_soft_tick;
+    float     pos_tgt_seen;
+    float     pos_v_cmd;
+    float     pos_v_sect;
+    float     pos_vdiff_deg;
+    uint32_t  pos_vdiff_tick;
+    float     pos_vpos_raw;
+    uint16_t  pos_win10_edges;
+    uint32_t  pre_cyc_cnt;
+    uint32_t  pre_cyc_max;
+    uint32_t  pre_cyc_sum;
+    uint32_t  pre_t0;
+    uint8_t   pwm_evt;
+    int32_t   pwm_evt_err;
+    int32_t   pwm_evt_pos;
+    uint8_t   pwm_idle_en;
+    uint8_t   pwm_idle_off;
+    uint32_t  pwm_idle_tick;
+    uint8_t   pwm_on;
+    uint32_t  pwm_on_tick;
+    uint32_t  tm_Ttick;
+    uint8_t   tm_active;
+    float     tm_dbg_ff;
+    float     tm_dbg_trim;
+    float     tm_dbg_verr;
+    float     tm_deg0;
+    int32_t   tm_done_band;
+    int32_t   tm_done_drive;
+    uint8_t   tm_done_evt;
+    int32_t   tm_done_iq;
+    int32_t   tm_done_tv;
+    float     tm_iq;
+    float     tm_max_drive;
+    float     tm_max_iq;
+    float     tm_max_tverr;
+    uint8_t   tm_phase;
+    float     tm_posobs;
+    int8_t    tm_sgn;
+    uint32_t  tm_t0;
+    float     tm_ta;
+    float     tm_tapp;
+    float     tm_tc;
+    float     tm_td;
+    float     tm_trim_out;
+    float     tm_vapp;
+    float     tm_vc;
+    float     tm_vobs;
+    float     tm_vprev;
+    uint8_t   tm_vprev_valid;
+} FOC_Priv_t;
+
+static FOC_Priv_t s_priv[CFG_MOTOR_NUM];
+
+#define s_ang_cyc_cnt          (s_priv[mi].ang_cyc_cnt)
+#define s_ang_cyc_max          (s_priv[mi].ang_cyc_max)
+#define s_ang_cyc_sum          (s_priv[mi].ang_cyc_sum)
+#define s_cur_cyc_cnt          (s_priv[mi].cur_cyc_cnt)
+#define s_cur_cyc_max          (s_priv[mi].cur_cyc_max)
+#define s_cur_cyc_sum          (s_priv[mi].cur_cyc_sum)
+#define s_cur_dt_s             (s_priv[mi].cur_dt_s)
+#define s_erpm_filt            (s_priv[mi].erpm_filt)
+#define s_law_cyc_cnt          (s_priv[mi].law_cyc_cnt)
+#define s_law_cyc_max          (s_priv[mi].law_cyc_max)
+#define s_law_cyc_sum          (s_priv[mi].law_cyc_sum)
+#define s_law_div              (s_priv[mi].law_div)
+#define s_law_t0               (s_priv[mi].law_t0)
+#define s_man_oc_cnt           (s_priv[mi].man_oc_cnt)
+#define s_oc_cnt               (s_priv[mi].oc_cnt)
+#define s_pos_a_cmd            (s_priv[mi].pos_a_cmd)
+#define s_pos_allow_tick       (s_priv[mi].pos_allow_tick)
+#define s_pos_arm_tick         (s_priv[mi].pos_arm_tick)
+#define s_pos_block_tick       (s_priv[mi].pos_block_tick)
+#define s_pos_blocked_hard     (s_priv[mi].pos_blocked_hard)
+#define s_pos_blocked_logged   (s_priv[mi].pos_blocked_logged)
+#define s_pos_brake_end        (s_priv[mi].pos_brake_end)
+#define s_pos_dir_last         (s_priv[mi].pos_dir_last)
+#define s_pos_dir_run          (s_priv[mi].pos_dir_run)
+#define s_pos_edge_seen        (s_priv[mi].pos_edge_seen)
+#define s_pos_erpm_filt        (s_priv[mi].pos_erpm_filt)
+#define s_pos_err_allow        (s_priv[mi].pos_err_allow)
+#define s_pos_err_flip_tick    (s_priv[mi].pos_err_flip_tick)
+#define s_pos_err_run_tick     (s_priv[mi].pos_err_run_tick)
+#define s_pos_err_sign         (s_priv[mi].pos_err_sign)
+#define s_pos_esc_stalled      (s_priv[mi].pos_esc_stalled)
+#define s_pos_fast_cnt         (s_priv[mi].pos_fast_cnt)
+#define s_pos_fly_cnt          (s_priv[mi].pos_fly_cnt)
+#define s_pos_flying           (s_priv[mi].pos_flying)
+#define s_pos_freeze_t0        (s_priv[mi].pos_freeze_t0)
+#define s_pos_freeze_tick      (s_priv[mi].pos_freeze_tick)
+#define s_pos_frozen           (s_priv[mi].pos_frozen)
+#define s_pos_hold             (s_priv[mi].pos_hold)
+#define s_pos_hold_in_tick     (s_priv[mi].pos_hold_in_tick)
+#define s_pos_hop_cnt          (s_priv[mi].pos_hop_cnt)
+#define s_pos_hop_give         (s_priv[mi].pos_hop_give)
+#define s_pos_integ            (s_priv[mi].pos_integ)
+#define s_pos_iq_prev          (s_priv[mi].pos_iq_prev)
+#define s_pos_jump_cnt         (s_priv[mi].pos_jump_cnt)
+#define s_pos_jump_seen        (s_priv[mi].pos_jump_seen)
+#define s_pos_kick_cnt         (s_priv[mi].pos_kick_cnt)
+#define s_pos_kick_edge_tick   (s_priv[mi].pos_kick_edge_tick)
+#define s_pos_kick_end_tick    (s_priv[mi].pos_kick_end_tick)
+#define s_pos_kick_fail        (s_priv[mi].pos_kick_fail)
+#define s_pos_kick_next_tick   (s_priv[mi].pos_kick_next_tick)
+#define s_pos_move             (s_priv[mi].pos_move)
+#define s_pos_sect_prev        (s_priv[mi].pos_sect_prev)
+#define s_pos_sect_tick        (s_priv[mi].pos_sect_tick)
+#define s_pos_settle_etick     (s_priv[mi].pos_settle_etick)
+#define s_pos_settle_tick      (s_priv[mi].pos_settle_tick)
+#define s_pos_settling         (s_priv[mi].pos_settling)
+#define s_pos_soft_dir         (s_priv[mi].pos_soft_dir)
+#define s_pos_soft_end_tick    (s_priv[mi].pos_soft_end_tick)
+#define s_pos_soft_etick0      (s_priv[mi].pos_soft_etick0)
+#define s_pos_soft_on          (s_priv[mi].pos_soft_on)
+#define s_pos_soft_sect0       (s_priv[mi].pos_soft_sect0)
+#define s_pos_soft_start_deg   (s_priv[mi].pos_soft_start_deg)
+#define s_pos_soft_tick        (s_priv[mi].pos_soft_tick)
+#define s_pos_tgt_seen         (s_priv[mi].pos_tgt_seen)
+#define s_pos_v_cmd            (s_priv[mi].pos_v_cmd)
+#define s_pos_v_sect           (s_priv[mi].pos_v_sect)
+#define s_pos_vdiff_deg        (s_priv[mi].pos_vdiff_deg)
+#define s_pos_vdiff_tick       (s_priv[mi].pos_vdiff_tick)
+#define s_pos_vpos_raw         (s_priv[mi].pos_vpos_raw)
+#define s_pos_win10_edges      (s_priv[mi].pos_win10_edges)
+#define s_pre_cyc_cnt          (s_priv[mi].pre_cyc_cnt)
+#define s_pre_cyc_max          (s_priv[mi].pre_cyc_max)
+#define s_pre_cyc_sum          (s_priv[mi].pre_cyc_sum)
+#define s_pre_t0               (s_priv[mi].pre_t0)
+#define s_pwm_evt              (s_priv[mi].pwm_evt)
+#define s_pwm_evt_err          (s_priv[mi].pwm_evt_err)
+#define s_pwm_evt_pos          (s_priv[mi].pwm_evt_pos)
+#define s_pwm_idle_en          (s_priv[mi].pwm_idle_en)
+#define s_pwm_idle_off         (s_priv[mi].pwm_idle_off)
+#define s_pwm_idle_tick        (s_priv[mi].pwm_idle_tick)
+#define s_pwm_on               (s_priv[mi].pwm_on)
+#define s_pwm_on_tick          (s_priv[mi].pwm_on_tick)
+#define s_tm_Ttick             (s_priv[mi].tm_Ttick)
+#define s_tm_active            (s_priv[mi].tm_active)
+#define s_tm_dbg_ff            (s_priv[mi].tm_dbg_ff)
+#define s_tm_dbg_trim          (s_priv[mi].tm_dbg_trim)
+#define s_tm_dbg_verr          (s_priv[mi].tm_dbg_verr)
+#define s_tm_deg0              (s_priv[mi].tm_deg0)
+#define s_tm_done_band         (s_priv[mi].tm_done_band)
+#define s_tm_done_drive        (s_priv[mi].tm_done_drive)
+#define s_tm_done_evt          (s_priv[mi].tm_done_evt)
+#define s_tm_done_iq           (s_priv[mi].tm_done_iq)
+#define s_tm_done_tv           (s_priv[mi].tm_done_tv)
+#define s_tm_iq                (s_priv[mi].tm_iq)
+#define s_tm_max_drive         (s_priv[mi].tm_max_drive)
+#define s_tm_max_iq            (s_priv[mi].tm_max_iq)
+#define s_tm_max_tverr         (s_priv[mi].tm_max_tverr)
+#define s_tm_phase             (s_priv[mi].tm_phase)
+#define s_tm_posobs            (s_priv[mi].tm_posobs)
+#define s_tm_sgn               (s_priv[mi].tm_sgn)
+#define s_tm_t0                (s_priv[mi].tm_t0)
+#define s_tm_ta                (s_priv[mi].tm_ta)
+#define s_tm_tapp              (s_priv[mi].tm_tapp)
+#define s_tm_tc                (s_priv[mi].tm_tc)
+#define s_tm_td                (s_priv[mi].tm_td)
+#define s_tm_trim_out          (s_priv[mi].tm_trim_out)
+#define s_tm_vapp              (s_priv[mi].tm_vapp)
+#define s_tm_vc                (s_priv[mi].tm_vc)
+#define s_tm_vobs              (s_priv[mi].tm_vobs)
+#define s_tm_vprev             (s_priv[mi].tm_vprev)
+#define s_tm_vprev_valid       (s_priv[mi].tm_vprev_valid)
+
+/* 把一台电机的内部状态恢复成上电默认值(只由 FOC_Control_Init 调用) */
+static void FOC_Priv_Reset(uint8_t mi);
+
 
 /* ---- 各状态的执行体(每拍一个) ---- */
 static void FOC_DoIdle(FOC_Control_t *foc);
@@ -28,7 +271,7 @@ static void FOC_UpdateCurrent(FOC_Control_t *foc);
 
 /* 三相输出是否已使能(正在驱动). 输出未使能(三相浮空/停止)时 ADC 采到的
    电流无意义(浮空基线≠0A基准), 不能拿去做过流判断, 否则会误报过流. */
-static uint8_t s_pwm_on = 0;
+
 
 /* 过流去抖 + 开通消隐.
    电流采样在开关瞬间有尖峰(静止时噪声已有 ±0.5A, PWM 刚开通的瞬态更大),
@@ -36,8 +279,8 @@ static uint8_t s_pwm_on = 0;
    vd 只有 -0.070(环路并未饱和), 即"先出现大电流读数、环路才去拉", 属采样
    尖峰/瞬态而非环路失控. 对策: (a) 使能输出后先消隐 ~100ms;
    (b) 必须连续 4 次(200us)都超门限才判过流. */
-static uint8_t  s_oc_cnt = 0;
-static uint32_t s_pwm_on_tick = 0;
+
+
 static const uint8_t  OC_DEBOUNCE = 4U;
 static const uint32_t OC_BLANK_TICKS = (100U * FOC_TICKS_PER_MS);   /* = 100ms */
 
@@ -57,42 +300,42 @@ static const uint32_t OC_BLANK_TICKS = (100U * FOC_TICKS_PER_MS);   /* = 100ms *
 #define PWM_IDLE_OFF_EXIT_DEG   6.0f    /* 退出门限(滞环): 漂出它才重新使能 */
 #define PWM_IDLE_OFF_CUR_A      0.06f   /* |iq_ref| 超它就重新使能 */
 #define PWM_IDLE_OFF_ARM_TICKS  (150U * FOC_TICKS_PER_MS)   /* 零电流持续 150ms 才关断 */
-static uint8_t  s_pwm_idle_en   = 1U;   /* 1 = 允许到位关 PWM(**默认开启**, 按 'A' 关) */
-static uint8_t  s_pwm_idle_off  = 0U;   /* 1 = 当前已关断 */
-static uint32_t s_pwm_idle_tick = 0U;
+
+
+
 
 /* ★ 2026-10-24: 关断/使能事件改为"只置标志", 由主循环打印
    实测: 原来在中断里 LOGD(走 vsnprintf + RTT) 会把那一拍的 CUR 从
    8.3us 拉到 17us —— 这是 [PROF] 里 max 虚高的主因之一。 */
-static uint8_t  s_pwm_evt      = 0U;    /* 0=无 1=idle-off 2=idle-on */
-static int32_t  s_pwm_evt_pos  = 0;
-static int32_t  s_pwm_evt_err  = 0;
+
+
+
 
 /* ★ 2026-10-24 位置律耗时统计(DWT 打点, 只给 [PROF] 诊断用, 不参与控制)
    s_law_t0 在分频门里置位, 在外层律结束时相减 ⇒ 得到“外层位置律独占”的周期数。
    目的: 搞清 43 µs 的最坏一拍到底是 轨迹/爬行/电流环 哪一块占的, 再决定搬哪块。 */
-static uint32_t s_law_t0      = 0U;
-static uint32_t s_law_cyc_sum = 0U;
-static uint32_t s_law_cyc_max = 0U;
-static uint32_t s_law_cyc_cnt = 0U;
+
+
+
+
 
 /* ★ 2026-10-24 拆分计时的另两段
      PRE: FOC_DoPositionLoop 入口 → 分频门(每拍都跑)
      CUR: FOC_UpdateCurrent 全程(每拍都跑) */
-static uint32_t s_pre_t0      = 0U;
-static uint32_t s_pre_cyc_sum = 0U;
-static uint32_t s_pre_cyc_max = 0U;
-static uint32_t s_pre_cyc_cnt = 0U;
-static uint32_t s_cur_cyc_sum = 0U;
-static uint32_t s_cur_cyc_max = 0U;
-static uint32_t s_cur_cyc_cnt = 0U;
+
+
+
+
+
+
+
 
 /* ANG: FOC_UpdateAngle(角度观测器)单独计时 —— 用来把 PRE 再拆一刀 */
-static uint32_t s_ang_cyc_sum = 0U;
-static uint32_t s_ang_cyc_max = 0U;
-static uint32_t s_ang_cyc_cnt = 0U;
 
-static float s_cur_dt_s = 0.0f;   /* 电流环的 dt_s = 1/pwm_freq(常量, 缓存) */
+
+
+
+
 
 static void FOC_ProfAcc(uint32_t cyc, uint32_t *sum, uint32_t *pmax, uint32_t *cnt)
 {
@@ -101,25 +344,29 @@ static void FOC_ProfAcc(uint32_t cyc, uint32_t *sum, uint32_t *pmax, uint32_t *c
     if (cyc > *pmax) { *pmax = cyc; }
 }
 
-void FOC_Control_SetPwmIdleOff(uint8_t en)
+void FOC_Control_SetPwmIdleOff(uint8_t motor, uint8_t en)
 {
+    uint8_t mi = motor;
     s_pwm_idle_en = en ? 1U : 0U;
     s_pwm_idle_tick = 0U;
 }
 
-uint8_t FOC_Control_GetPwmIdleOff(void)
+uint8_t FOC_Control_GetPwmIdleOff(uint8_t motor)
 {
+    uint8_t mi = motor;
     return s_pwm_idle_en;
 }
 
-uint8_t FOC_Control_GetPwmIdleOffActive(void)
+uint8_t FOC_Control_GetPwmIdleOffActive(uint8_t motor)
 {
+    uint8_t mi = motor;
     return s_pwm_idle_off;
 }
 
 /* 读并清零拆分计时(主循环调) */
-void FOC_Control_TakeSplitProf(FOC_SplitProf_t *out)
+void FOC_Control_TakeSplitProf(uint8_t motor, FOC_SplitProf_t *out)
 {
+    uint8_t mi = motor;
     uint32_t pre_s, pre_m, pre_c;
     uint32_t ang_s, ang_m, ang_c;
     uint32_t law_s, law_m, law_c;
@@ -157,8 +404,9 @@ void FOC_Control_TakeSplitProf(FOC_SplitProf_t *out)
 }
 
 /* ★ 2026-10-24: 取走待打印的 PWM 关断/使能事件(主循环调, 读即清) */
-uint8_t FOC_Control_TakePwmEvent(int32_t *pos_mdeg, int32_t *err_mdeg)
+uint8_t FOC_Control_TakePwmEvent(uint8_t motor, int32_t *pos_mdeg, int32_t *err_mdeg)
 {
+    uint8_t mi = motor;
     uint8_t ev;
 
     __disable_irq();
@@ -200,15 +448,19 @@ static const uint32_t OL_MAN_TRIP_MS = 300U;
    (每拍 ±数百 eRPM 的假转速). 速度环若直接用会被噪声驱动 → 电流在 ±限幅间打满
    → 电机剧烈振动(bang-bang 极限环). 用 ~100ms 时间常数滤波后再喂速度环.
    20kHz 下 alpha = dt/(tau+dt) ≈ 50us/100ms ≈ 0.0005. */
-static float s_erpm_filt = 0.0f;
+
 
 /* 手动模式的持续大电流计数(见 OL_MAN_TRIP_*) */
-static uint32_t s_man_oc_cnt = 0;
+
 
 /* ---- 初始化: 装配置 + 清全部状态 + 初始化四个环 ---- */
 void FOC_Control_Init(FOC_Control_t *foc, const FOC_Config_t *config)
 {
     foc->config = *config;
+    uint8_t mi = foc->config.motor_id;
+
+    /* 该电机的内部状态(轨迹/爬行/到位静音/诊断计数…)恢复默认值 */
+    FOC_Priv_Reset(mi);
 
     /* ★ 初始化正弦查表(Park/逆Park/TM_Profile4 都用它)。
        必须在任何控制中断启动之前调 —— 万一忘了, FOC_SinCos 里有兜底自动初始化,
@@ -312,7 +564,8 @@ void FOC_Control_Init(FOC_Control_t *foc, const FOC_Config_t *config)
                       500.0f, config->pole_pairs);
 
     /* SVPWM 输出(顺便把死区补偿量算出来) */
-    PWM_Output_Init(&foc->pwm, config->pwm_freq, config->deadtime_ns);
+    PWM_Output_Init(&foc->pwm, config->motor_id, config->pwm_freq,
+                    config->deadtime_ns);
 
     /* 测量值清零 */
     foc->current.u = 0.0f;
@@ -367,6 +620,7 @@ void FOC_Control_Init(FOC_Control_t *foc, const FOC_Config_t *config)
    ⚠ 本函数不含测量, 电流/角度必须已被调用方算好。 */
 void FOC_Control_Run(FOC_Control_t *foc, float dt_s)
 {
+    uint8_t mi = foc->config.motor_id;
     /* 过流检查: 只在三相输出真正使能驱动时才判断; IDLE/制动/故障或刚切到
        ALIGN 而 PWM 尚未使能的那一拍, 测到的电流是三相浮空的无效值, 跳过.
        再加开通消隐(100ms)与连续 4 次去抖, 避免开关尖峰误触发保护.
@@ -433,9 +687,10 @@ void FOC_Control_Run(FOC_Control_t *foc, float dt_s)
 
 static void FOC_DoIdle(FOC_Control_t *foc)
 {
+    uint8_t mi = foc->config.motor_id;
     (void)foc;
     foc->flags.enabled = 0;
-    PWM_Output_Disable();
+    PWM_Output_Disable(foc->config.motor_id);
     s_pwm_on = 0;
 }
 
@@ -614,6 +869,7 @@ static void FOC_DoCurrentLoop(FOC_Control_t *foc, float dt_s)
 
 static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
 {
+    uint8_t mi = foc->config.motor_id;
     float erpm_now;
     float iq_target;
 
@@ -1251,30 +1507,27 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
 /* 轨迹状态量(2026-10-11am 模型前馈 / 2026-10-11ao 速度观测器):
    s_tm_iq=本拍电流; s_tm_vprev=上一拍轨迹速度(算加速度项);
    s_tm_vobs/s_tm_posobs=速度观测器状态(只用于阻尼) */
-static float   s_tm_iq          = 0.0f;
-static float   s_tm_vprev       = 0.0f;
-static uint8_t s_tm_vprev_valid = 0U;
-static float   s_tm_vobs        = 0.0f;
-static float   s_tm_posobs      = 0.0f;
-static float   s_tm_dbg_verr    = 0.0f;   /* 日志: 轨迹位置误差(°) */
-static float   s_tm_dbg_ff      = 0.0f;   /* 日志: 摩擦前馈(A) */
-static float   s_tm_dbg_trim    = 0.0f;   /* 日志: 微调+阻尼(A) */
+
+
+
+
+
+
+
+
 /* ★ 2026-10-24: 单次轨迹的客观指标(峰值跟踪误差 / 峰值指令电流)。
    用途: 比较“力矩档”是否真的改善了深齿槽滞后 —— 不需要翻长日志,
    每跑完一段轨迹就打一行 [TM] done。 */
-static float   s_tm_max_tverr   = 0.0f;   /* max|参考−实际| (°) */
-static float   s_tm_max_iq      = 0.0f;   /* max|Iqref| (A) */
-static float   s_tm_max_drive   = 0.0f;   /* 本次轨迹用过的**最大**驱动侧上限(A)
-                                             2026-10-25: drive 现在是随 |verr| 变的,
-                                             只报末尾的瞬时值没意义; 报峰值才能
-                                             看出"到底有没有放开到 band"。 */
+
+
+
 /* 轨迹结束事件 —— ★ 不能直接在 ISR 里打日志: 实测会让那一拍的 LAW 从
    12.9us 涨到 16.8us(vsnprintf + RTT)。所以只置标志, 由主循环打印。 */
-static uint8_t s_tm_done_evt    = 0U;
-static int32_t s_tm_done_tv     = 0;
-static int32_t s_tm_done_iq     = 0;
-static int32_t s_tm_done_band   = 0;
-static int32_t s_tm_done_drive  = 0;
+
+
+
+
+
 /* ★★ 2026-10-11al 60→150: 收尾段靠轨迹修正项把最后几度拉进来(见 POS_TM_DONE_DEG),
    60°/s 对 20° 的滞后要 0.35s 而且已经偏慢; 150°/s 仍低于齿槽擒住极限 195°/s。 */
 #define POS_TM_TRIM_MAX_DEG_S   150.0f   /* 跟踪修正项限幅(机械°/s) */
@@ -1319,7 +1572,7 @@ static int32_t s_tm_done_drive  = 0;
 #define POS_TRIM_SLEW_EN        0
 #define POS_TRIM_SLEW_UP_A_S    4.0f
 #if POS_TRIM_SLEW_EN
-static float   s_tm_trim_out    = 0.0f;   /* 上一拍的 trim(slew 状态) */
+
 #endif
 
 /* ★★★ 2026-10-25 跑飞保护的门槛改成**自适应** -----------------------------
@@ -1332,9 +1585,22 @@ static float   s_tm_trim_out    = 0.0f;   /* 上一拍的 trim(slew 状态) */
  * -------------------------------------------------------------------------- */
 #define POS_RUNAWAY_MARGIN_DEG  3600.0f  /* 10 圈余量(2026-10-25: 2160→3600) */
 #define POS_RUNAWAY_MIN_DEG     720.0f   /* 绝对下限(2 圈) */
-static float   s_pos_err_allow  = POS_RUNAWAY_MIN_DEG;
-static float   s_pos_tgt_seen   = 1.0e9f;   /* 上次看到的指令目标(识别换目标) */
-static uint32_t s_pos_allow_tick = 0U;      /* 上次跑位置律的 tick(识别中断) */
+
+/* 每台电机的内部状态恢复默认值(只由 FOC_Control_Init 调一次)。
+   共享的力矩档/速度档不在这里, 见 FOC_App_Init。 */
+static void FOC_Priv_Reset(uint8_t mi)
+{
+    if (mi >= CFG_MOTOR_NUM) { return; }
+    memset(&s_priv[mi], 0, sizeof(s_priv[mi]));
+    s_priv[mi].pwm_idle_en   = 1U;                  /* 到位静音默认开启(按 'A' 关) */
+    s_priv[mi].pos_err_allow = POS_RUNAWAY_MIN_DEG; /* 跑飞保护的最小允许误差 */
+    s_priv[mi].pos_tgt_seen  = 1.0e9f;
+    s_priv[mi].tm_sgn        = 1;
+}
+
+
+
+
 
 #define POS_TM_DONE_DEG         3.0f     /* |err| 小于它 ⇒ 轨迹交由普通逻辑收尾 */
 #define POS_TM_TAIL_TICKS       (1500U * FOC_TICKS_PER_MS)  /* 收尾段最长再扰 1.5s */
@@ -1537,52 +1803,52 @@ static uint32_t s_pos_allow_tick = 0U;      /* 上次跑位置律的 tick(识别
 #define POS_KICK_COOLDOWN_TICKS (800U * FOC_TICKS_PER_MS)   /* 两次脉冲最小间隔 */
 
 /* 位置环积分项(A) 与 阻尼用滤波速度(eRPM) */
-static float s_pos_integ = 0.0f;
-static float s_pos_erpm_filt = 0.0f;
+
+
 /* 位置差分测速用(2026-10-11g): 10ms 窗口, 无滞后 */
-static float    s_pos_vdiff_deg  = 0.0f;
-static uint32_t s_pos_vdiff_tick = 0U;
+
+
 /* 2026-10-11o: 位置差分那一路的原始值(诊断只看, 不参与控制) */
-static float    s_pos_vpos_raw   = 0.0f;
+
 /* ---- 2026-10-11r 位置差闸门 + 动/静判定 ---- */
-static uint16_t s_pos_win10_edges = 0U;    /* 本 10ms 窗口内的霍尔边沿数 */
-static uint32_t s_pos_edge_seen  = 0U;     /* 上一拍看到的 edge_tick(用于计数) */
+
+
 /* ★ 2026-10-11t 动/静判定: 100ms 内净跨了几个扇区 */
-static int32_t  s_pos_sect_prev = 0;
-static uint32_t s_pos_sect_tick = 0U;
-static uint8_t  s_pos_move      = 0U;     /* 1 = 200ms 内净跨过扇区 ⇒ 真的在动 */
-static uint8_t  s_pos_flying    = 0U;     /* 1 = 连续 2 窗净跨≥2 扇区 ⇒ 平均≥155°/s(=真的在飞) */
-static uint8_t  s_pos_fly_cnt   = 0U;     /* "在飞"滞后计数(见下) */
-static float    s_pos_v_sect    = 0.0f;   /* 由净扇区数算的速度(诊断) */
-static uint16_t s_pos_jump_cnt   = 0U;     /* 读数被判为"跳变"丢弃的次数(诊断) */
+
+
+
+
+
+
+
 /* ---- 2026-10-11s "有意掰一格"状态 ---- */
-static uint8_t  s_pos_hop_give   = 0U;     /* 1 = 掰不动, 认输(接受静差) */
-static uint8_t  s_pos_hop_cnt    = 0U;     /* 连续掰了几次 */
+
+
 /* 2026-10-11x 近目标"稳定爬行"状态(见 POS_SOFT_ON_DEG 注释) */
-static uint8_t  s_pos_soft_on    = 0U;
-static int8_t   s_pos_soft_dir   = 0;
-static uint32_t s_pos_soft_tick  = 0U;
-static float    s_pos_soft_start_deg = 0.0f;  /* 本次推动起点的读数(2026-10-11y 按位移退出) */
-static uint32_t s_pos_soft_end_tick  = 0U;    /* 上次推动结束时刻(防抖) */
-static int32_t  s_pos_soft_sect0     = 0;     /* 本次推动起点时的扇区序号(2026-10-11z) */
-static uint32_t s_pos_soft_etick0    = 0U;    /* 本次推动起点时的霍尔边沿时刻(2026-10-11aa) */
+
+
+
+
+
+
+
 /* ---- 2026-10-11ae 定时轨迹状态(命令 t<deg> d<sec>, 见 POS_TM_PART 注释) ---- */
-static uint8_t  s_tm_active = 0U;
-static uint8_t  s_tm_phase  = 0U;     /* 1..9: 加速/匀速/减速分段号(0=未激活) */
-static uint32_t s_tm_t0     = 0U;
-static uint32_t s_tm_Ttick  = 0U;
-static float    s_tm_deg0   = 0.0f;   /* 轨迹起点的机械角读数(°) */
-static int8_t   s_tm_sgn    = 1;
-static float    s_tm_vc     = 0.0f;   /* 巡航速度(机械°/s) */
-static float    s_tm_vapp   = 0.0f;   /* 逼近段速度(机械°/s, 2026-10-11an) */
+
+
+
+
+
+
+
+
 /* ★★ 2026-11-22: 四段时长在**武装时算一次**并固化。
    不能再在位置律里用 `s_tm_Ttick` 反推 —— 夹位后 Ttick 是 T_eff(< 名义 T)，
    拿它去乘 2/9、3/9 会把 tc/tapp 算小，和算 vc 时用的分段对不上 ⇒
    轨迹走完也到不了 D。 */
-static float    s_tm_ta     = 0.0f;   /* 加速段时长(s) */
-static float    s_tm_tc     = 0.0f;   /* 匀速段时长(s) */
-static float    s_tm_td     = 0.0f;   /* 减速段时长(s) */
-static float    s_tm_tapp   = 0.0f;   /* 逼近段时长(s) */
+
+
+
+
 /* ✖✖ 2026-10-25 `A2h`（参考调速器）**实测失败，已全部回退**。
    用户评价：「效果不平滑，感觉走半圈慢一点，然后又加速，重复循环」。
    实测：`max|tv|=43.7°`（`A2g` 是 40.8°，没改善），总耗时 **12.8s / 标称 8.10s**。
@@ -1595,53 +1861,53 @@ static float    s_tm_tapp   = 0.0f;   /* 逼近段时长(s) */
    教训：本机的被控对象速度是 **15.47° 阶梯**的，任何“让参考等转子”的做法
    都会把参考也变成阶梯。想平滑只能从“旋转矢量/前馈”入手，不能动参考。 */
 /* 2026-10-11v: 上一次指令电流(用于检测大阶跃 ⇒ 预置电流环积分) */
-static float    s_pos_iq_prev    = 0.0f;
+
 /* 脱困刹车状态(2026-10-11j) */
-static uint8_t  s_pos_esc_stalled = 0U;
-static uint32_t s_pos_brake_end   = 0U;
+
+
 /* 误差符号抖动抑制(2026-10-11k): 上次误差符号 + 最后一次翻号时刻 */
-static int8_t   s_pos_err_sign    = 0;
-static uint32_t s_pos_err_flip_tick = 0U;
+
+
 /* 到位死区状态(2026-10-11p): 1 = 已进入死区、完全撤力 */
-static uint8_t  s_pos_hold = 0U;
-static uint32_t s_pos_hold_in_tick = 0U;   /* "|err| 连续在容差内"的起点 */
+
+
 /* 2026-10-11ah 近目标"松手静默"状态(见 POS_SETTLE_TICKS 注释) */
-static uint32_t s_pos_settle_tick = 0U;    /* 0 = 不在静默期 */
-static uint32_t s_pos_settle_etick = 0U;   /* 已处理过的最新霍尔边沿 */
-static uint8_t  s_pos_settling    = 0U;    /* 1 = 本拍静默(强撤力) */
+
+
+
 /* 2026-10-11ai 读数跳变 ⇒ 撤力(见 POS_FREEZE_TICKS 注释) */
-static uint32_t s_pos_freeze_tick = 0U;    /* 最近一次跳变时刻 */
-static uint32_t s_pos_freeze_t0   = 0U;    /* 本轮静默起点 */
-static uint16_t s_pos_jump_seen   = 0U;    /* 已处理到的 s_pos_jump_cnt */
-static uint8_t  s_pos_frozen      = 0U;    /* 1 = 本拍因读数跳变而撤力 */
+
+
+
+
 /* 2026-10-11aj “真在飞”快判据: 连续同向边沿计数(见 POS_DIR_RUN_MIN)
    ⚠ `Hall_State_t.dir` 是 **uint8_t**(存 -1 时实际是 0xFF) ⇒ 比较前必须
    显式转 int8_t, 否则“同向”永远判不成立(0xFF != -1)。 */
-static uint16_t s_pos_dir_run     = 0U;
-static int8_t   s_pos_dir_last    = 0;
+
+
 
 /* 速度规划器状态(2026-10-09j): 当前命令速度(eRPM) 与命令加速度(eRPM/s) */
-static float s_pos_v_cmd = 0.0f;
-static float s_pos_a_cmd = 0.0f;
+
+
 
 /* 破黏脉冲状态 */
-static uint32_t s_pos_kick_end_tick  = 0U;   /* > foc->tick 表示脉冲进行中 */
-static uint32_t s_pos_kick_next_tick = 0U;   /* 下一次允许触发的时刻 */
-static uint32_t s_pos_kick_edge_tick = 0U;   /* 脉冲开始时的霍尔边沿计数(见下) */
-static uint16_t s_pos_kick_cnt       = 0U;   /* 累计脉冲数(日志用) */
+
+
+
+
 /* 2026-10-11l: 连续"打完没动"的脉冲数 / 已判定推不动 */
-static uint8_t  s_pos_kick_fail      = 0U;
-static uint8_t  s_pos_blocked_hard   = 0U;
+
+
 /* 位置积分"开闸"计时: 规划器持续要求运动 POS_INTEG_ARM_TICKS 之后才非 0 */
-static uint32_t s_pos_arm_tick       = 0U;
+
 
 /* 位置环堵转报警标志: 一旦报警就保持, 直到误差回到容差内才复位 */
-static uint8_t s_pos_blocked_logged = 0U;
+
 /* "本轮超差"起点: 换目标/刚起步时 err 必然大, 但"刚起步"不等于"堵转"。
    原来只看"距上次霍尔边沿", 而停在到位点时本来就没有边沿 ⇒ 一按目标键立刻
    误报(实测: `Set tar[POS] BLOCKED? err=45.5deg, no hall edge for 11897ms`,
    同时把破黏脉冲也误触发了一次)。改为计时"err 连续超差"的时长。 */
-static uint32_t s_pos_err_run_tick = 0U;
+
 /* ★★ 2026-10-11ag "机构推不动"不再永久生效 ----------------------------------
    实测(10-11ae 日志) `bh=1` + `err=44.06` 时环路 **25 秒一点力也不出**:
    ① `blocked_hard` 挡住驱动; ② 温和爬行的门槛是 |err| < POS_SOFT_ZONE_DEG(35)
@@ -1651,8 +1917,8 @@ static uint32_t s_pos_err_run_tick = 0U;
 #define POS_BLOCK_RETRY_TICKS  (3000U * FOC_TICKS_PER_MS)
 
 /* 位置环"飞车"计时: 滤波速度持续超过门限的拍数 */
-static uint32_t s_pos_fast_cnt = 0U;
-static uint32_t s_pos_block_tick = 0U;   /* blocked_hard 置位的时刻 */
+
+
 
 /* ---- 2026-10-11an 定时轨迹曲线: **4 段**(见 POS_TM_TA_FRAC 注释) ------
    输入: t=已过去的时间(s); ta/tc/td/tapp=加速/匀速/减速/逼近时长(s);
@@ -1898,6 +2164,7 @@ static void FOC_App_SetSpeedInt(float deg_s)
 
 static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
 {
+    uint8_t mi = foc->config.motor_id;
     float erpm_now;
     float iq_target;
     float pos_now_deg;
@@ -2145,7 +2412,7 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
        foc->current_loop.iq_ref / id_ref 沿用上一拍的值。 */
 #if (POS_LAW_DIV > 1U)
     {
-        static uint8_t s_law_div = 0U;
+
         if (++s_law_div < (uint8_t)POS_LAW_DIV) {
             FOC_ProfAcc(DWT->CYCCNT - s_pre_t0,
                         &s_pre_cyc_sum, &s_pre_cyc_max, &s_pre_cyc_cnt);
@@ -3102,16 +3369,18 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
 
 static void FOC_DoBrake(FOC_Control_t *foc, float dt_s)
 {
+    uint8_t mi = foc->config.motor_id;
     (void)foc;
     (void)dt_s;
-    PWM_Output_Disable();
+    PWM_Output_Disable(foc->config.motor_id);
     s_pwm_on = 0;
 }
 
 static void FOC_DoFault(FOC_Control_t *foc)
 {
+    uint8_t mi = foc->config.motor_id;
     foc->flags.fault = 1;
-    PWM_Output_Disable();
+    PWM_Output_Disable(foc->config.motor_id);
     s_pwm_on = 0;
 }
 
@@ -3134,6 +3403,7 @@ static void FOC_DoFault(FOC_Control_t *foc)
  * ===================================================================== */
 static void FOC_DoManual(FOC_Control_t *foc, float i_amp)
 {
+    uint8_t mi = foc->config.motor_id;
     float valpha, vbeta;
     float i_abs;
 
@@ -3202,6 +3472,7 @@ static void FOC_DoManual(FOC_Control_t *foc, float i_amp)
 
 void FOC_Control_StartManualTest(FOC_Control_t *foc)
 {
+    uint8_t mi = foc->config.motor_id;
     foc->ol_active     = 1;
     foc->ol_manual     = 1;
     foc->ol_pwm_only   = 0;
@@ -3241,6 +3512,7 @@ void FOC_Control_StartManualTest(FOC_Control_t *foc)
 
 void FOC_Control_ManualAdjust(FOC_Control_t *foc, float dv, float dhz)
 {
+    uint8_t mi = foc->config.motor_id;
     if (!foc->ol_active || !foc->ol_manual) {
         LOGD("[MAN] not in manual mode, press 'o' first\r\n");
         return;
@@ -3297,6 +3569,7 @@ void FOC_Control_ManualAdjust(FOC_Control_t *foc, float dv, float dhz)
  * ===================================================================== */
 static void FOC_DoOpenLoop(FOC_Control_t *foc, float dt_s)
 {
+    uint8_t mi = foc->config.motor_id;
     float ia, ib, i_amp;
     float valpha, vbeta;
     float i_abs;
@@ -3463,6 +3736,7 @@ static void FOC_DoOpenLoop(FOC_Control_t *foc, float dt_s)
 void FOC_Control_StartOpenLoopTest(FOC_Control_t *foc, float hz,
                                    float current_A, uint32_t dur_ms)
 {
+    uint8_t  mi  = foc->config.motor_id;
     float    tpm = foc->config.pwm_freq / 1000.0f;   /* tick 每毫秒 */
     uint32_t n   = (uint32_t)((float)dur_ms * tpm);
 
@@ -3527,6 +3801,7 @@ void FOC_Control_StartOpenLoopTest(FOC_Control_t *foc, float hz,
 
 void FOC_Control_StopOpenLoopTest(FOC_Control_t *foc, const char *reason)
 {
+    uint8_t mi = foc->config.motor_id;
     if (!foc->ol_active) return;
 
     foc->ol_active = 0;
@@ -3535,7 +3810,7 @@ void FOC_Control_StopOpenLoopTest(FOC_Control_t *foc, const char *reason)
     foc->current_loop.id_ref = 0.0f;
     foc->current_loop.iq_ref = 0.0f;
     foc->torque_dir = foc->ol_saved_torque;
-    PWM_Output_Disable();
+    PWM_Output_Disable(foc->config.motor_id);
     s_pwm_on = 0;
     foc->state = FOC_STATE_IDLE;
 
@@ -3601,6 +3876,7 @@ static void FOC_UpdateAngle(FOC_Control_t *foc, float *erpm_out)
         (vsnprintf + RTT 写入) 会把那一拍从 8.3us 拉到 17us。 */
 static uint8_t FOC_PwmIdleEval(FOC_Control_t *foc)
 {
+    uint8_t mi = foc->config.motor_id;
     uint8_t want_off = 0U;
     float   aerr     = fabsf(foc->position_loop.pos_err_deg);
     /* 滞环: 已关断时用更宽的门才能退出, 防止在门限附近 off/on 反复 */
@@ -3624,7 +3900,7 @@ static uint8_t FOC_PwmIdleEval(FOC_Control_t *foc)
 
     if ((want_off != 0U) && (s_pwm_idle_off == 0U)) {
         s_pwm_idle_off = 1U;
-        PWM_Output_Disable();
+        PWM_Output_Disable(foc->config.motor_id);
         s_pwm_on = 0U;      /* 关断期间采样无意义 ⇒ 不参与过流判断 */
         s_pwm_evt     = 1U; /* 交给主循环打印 */
         s_pwm_evt_pos = (int32_t)(foc->position_loop.pos_now_deg * 1000.0f);
@@ -3641,6 +3917,7 @@ static uint8_t FOC_PwmIdleEval(FOC_Control_t *foc)
 
 static void FOC_UpdateCurrent(FOC_Control_t *foc)
 {
+    uint8_t mi = foc->config.motor_id;
     float ialpha, ibeta, id, iq;
     float valpha, vbeta;
     uint32_t pt0 = DWT->CYCCNT;   /* ★ 拆分计时的 CUR 段起点 */
@@ -3710,6 +3987,7 @@ static void FOC_UpdateCurrent(FOC_Control_t *foc)
 /* ---- 状态机: 切状态(会先干净地停掉正在跑的开环自检) ---- */
 void FOC_Control_SetState(FOC_Control_t *foc, FOC_State_t state)
 {
+    uint8_t mi = foc->config.motor_id;
     if (foc->flags.fault) return;
     /* 开环测试(手动/自动 V-f/烟测)进行中要切到别的状态 → 先干净地停掉测试
        (恢复 torque_dir). 注意: **不能在这里 return**, 否则状态停在 IDLE,
@@ -3719,13 +3997,14 @@ void FOC_Control_SetState(FOC_Control_t *foc, FOC_State_t state)
     }
     foc->state = state;
     if (state == FOC_STATE_IDLE) {
-        PWM_Output_Disable();
+        PWM_Output_Disable(foc->config.motor_id);
         s_pwm_on = 0;
     }
 }
 
 void FOC_Control_SetPosTarget(FOC_Control_t *foc, float target_deg)
 {
+    uint8_t mi = foc->config.motor_id;
     foc->pos_target_deg_cmd = target_deg;
     foc->pos_target_user_set = 1U;   /* 即使还在 ALIGN/STARTUP 也要记住 */
     /* ★ 2026-10-11ae: 任何"设目标"(数字键/0~9/z/t)都取消正在跑的定时轨迹 */
@@ -3788,6 +4067,7 @@ void FOC_Control_SetPosTarget(FOC_Control_t *foc, float target_deg)
    与其硬冲过去撞齿槽(前几轮实测: 1000eRPM 撞进齿槽 = 抖动), 不如花够时间。 */
 void FOC_Control_SetTimedTarget(FOC_Control_t *foc, float target_deg, float dur_s)
 {
+    uint8_t mi = foc->config.motor_id;
     float pos0, dist, D, T, Tmin_a, Tmin_v;
     float T_eff;                     /* ★ 夹位后的实际总时长(≤ T) */
     float ta, tc, td, tapp;          /* ★ 4 段时长(唯一真源见 TM_SegTimes) */
@@ -3898,15 +4178,17 @@ void FOC_Control_SetTimedTarget(FOC_Control_t *foc, float target_deg, float dur_
 }
 
 /* 0 = 未在跑定时轨迹; 1..9 = 当前处于第几份(1=加速, 9=减速) */
-uint8_t FOC_Control_GetTimedPhase(void)
+uint8_t FOC_Control_GetTimedPhase(uint8_t motor)
 {
+    uint8_t mi = motor;
     return s_tm_active ? s_tm_phase : 0U;
 }
 
 /* ★ 2026-10-11ao 轨迹诊断(仅日志用): tv=轨迹位置误差(°), ff=摩擦前馈(A),
    tr=位置微调+阻尼(A), vob=观测速度(°/s)。判断“环是不是又在饱和打摆”。 */
-void FOC_Control_GetTrajDiag(float *verr, float *iq_ff, float *iq_trim, float *vobs)
+void FOC_Control_GetTrajDiag(uint8_t motor, float *verr, float *iq_ff, float *iq_trim, float *vobs)
 {
+    uint8_t mi = motor;
     if (verr    != 0) *verr    = s_tm_dbg_verr;
     if (iq_ff   != 0) *iq_ff   = s_tm_dbg_ff;
     if (iq_trim != 0) *iq_trim = s_tm_dbg_trim;
@@ -3914,68 +4196,79 @@ void FOC_Control_GetTrajDiag(float *verr, float *iq_ff, float *iq_trim, float *v
 }
 
 /* 位置环积分项(A) — 只给日志看, 判断"是不是靠积分顶着静摩擦" */
-float FOC_Control_GetPosIntegA(void)
+float FOC_Control_GetPosIntegA(uint8_t motor)
 {
+    uint8_t mi = motor;
     return s_pos_integ;
 }
 
 /* ★ 2026-10-11r 诊断: 1 = 50ms 窗判定"真的在动"; 0 = 判定已停(速度被当 0 用) */
-uint8_t FOC_Control_GetPosMove(void)
+uint8_t FOC_Control_GetPosMove(uint8_t motor)
 {
+    uint8_t mi = motor;
     return s_pos_move;
 }
 
 /* ★ 2026-10-11r 诊断: 位置读数被判为"跳变"而丢弃的次数(0 = 读数全程可信) */
-uint16_t FOC_Control_GetPosJumpCnt(void)
+uint16_t FOC_Control_GetPosJumpCnt(uint8_t motor)
 {
+    uint8_t mi = motor;
     return s_pos_jump_cnt;
 }
 
 /* ★ 2026-10-11r 诊断: 50ms 窗口净位移测速(eRPM) — 唯一可信的速度 */
-float FOC_Control_GetVelWinErpm(void)
+float FOC_Control_GetVelWinErpm(uint8_t motor)
 {
+    uint8_t mi = motor;
     return s_pos_v_sect;
 }
 
 /* ★★ 2026-10-11aa 诊断: 三个"静默锁" —— 用来区分"环路在等"还是"环路已放弃"
    (实测日志里 Iqref=-0.00 + 一个齿槽静差时, 光看 MAIN 行分不清是哪一把锁)。 */
-uint8_t FOC_Control_GetPosHoldFlag(void)
+uint8_t FOC_Control_GetPosHoldFlag(uint8_t motor)
 {
+    uint8_t mi = motor;
     return s_pos_hold;          /* 1 = 在到位死区里(撤力) */
 }
 
-uint8_t FOC_Control_GetPosGiveFlag(void)
+uint8_t FOC_Control_GetPosGiveFlag(uint8_t motor)
 {
+    uint8_t mi = motor;
     return s_pos_hop_give;      /* 1 = 爬行认输中 */
 }
 
-uint8_t FOC_Control_GetPosBlockFlag(void)
+uint8_t FOC_Control_GetPosBlockFlag(uint8_t motor)
 {
+    uint8_t mi = motor;
     return s_pos_blocked_hard;  /* 1 = 判定"力矩没加到转子上" */
 }
 
 /* ★ 2026-10-11ah 诊断: 1 = 正在"近目标松手静默"(跨过边界后强行撤力 250ms) */
-uint8_t FOC_Control_GetPosSettleFlag(void)
+uint8_t FOC_Control_GetPosSettleFlag(uint8_t motor)
 {
+    uint8_t mi = motor;
     return s_pos_settling;
 }
 
-uint16_t FOC_Control_GetPosHopCnt(void)
+uint16_t FOC_Control_GetPosHopCnt(uint8_t motor)
 {
+    uint8_t mi = motor;
     return (uint16_t)s_pos_hop_cnt;   /* 本轮爬行的连续失败次数 */
 }
 
 /* 位置环阻尼用的滤波速度(eRPM) — 只给日志看, 判断振荡/蠕动幅度 */
-float FOC_Control_GetPosErpm(void)
+float FOC_Control_GetPosErpm(uint8_t motor)
 {
+    uint8_t mi = motor;
     return s_pos_erpm_filt;
 }
 
 /* 2026-10-11o 诊断: “位置差分”那一路算出来的原始测速(eRPM)。
    专门用来定位“转子明明停住、而 vsp 却很大”到底是哪一路来的:
    观测器(ob)/位置差分(vp)/两者取最大后的 vsp, 一对比就清楚。 */
-float FOC_Control_GetVelPosErpm(void)
+float FOC_Control_GetVelPosErpm(uint8_t motor)
 {
+    uint8_t mi = motor;
     return s_pos_vpos_raw;
 }
 
@@ -4007,10 +4300,11 @@ void FOC_Control_SetTorqueProbe(FOC_Control_t *foc, float iq_A, uint32_t dur_ms)
 
 void FOC_Control_SetFault(FOC_Control_t *foc, uint32_t code)
 {
+    uint8_t mi = foc->config.motor_id;
     foc->fault_code = code;
     foc->flags.fault = 1;
     foc->state = FOC_STATE_FAULT;
-    PWM_Output_Disable();
+    PWM_Output_Disable(foc->config.motor_id);
     s_pwm_on = 0;
     s_oc_cnt = 0;
     /* 故障码 + 跳闸瞬间三相电流 + 母线电压:
@@ -4099,9 +4393,10 @@ uint8_t FOC_App_IsFault(void)
 
 /* 取走上一段定时轨迹的客观指标(主循环调, 读即清)。
    返回 1 = 有新数据。单位: 0.001° / 0.001A */
-uint8_t FOC_App_TakeMoveStats(int32_t *max_tv_mdeg, int32_t *max_iq_ma,
+uint8_t FOC_App_TakeMoveStats(uint8_t motor, int32_t *max_tv_mdeg, int32_t *max_iq_ma,
                               int32_t *band_ma, int32_t *drive_ma)
 {
+    uint8_t mi = motor;
     uint8_t ev;
 
     __disable_irq();

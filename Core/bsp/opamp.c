@@ -27,222 +27,181 @@
 OPAMP_HandleTypeDef hopamp1;
 OPAMP_HandleTypeDef hopamp2;
 OPAMP_HandleTypeDef hopamp3;
+OPAMP_HandleTypeDef hopamp4;
+OPAMP_HandleTypeDef hopamp5;
+OPAMP_HandleTypeDef hopamp6;
 
-/* OPAMP1 init function */
+/* ==========================================================================
+ * 6 路相电流前端 —— 全部是片内 PGA(增益 8), 输出不占引脚(OPAINTOEN=1),
+ * 内部直连 ADC(RM0440 Table 71 "Interconnect 21"):
+ *   OPAMP1→ADC1_IN13   OPAMP2→ADC2_IN16   OPAMP3→ADC2_IN18(或 ADC3_IN13)
+ *   OPAMP4→ADC5_IN5    OPAMP5→ADC5_IN3    OPAMP6→ADC4_IN17
+ *
+ * ★ 相与运放的对应关系(BldcClampV_2.0 原理图, 别再靠猜):
+ *   电机 1: U1 = OPAMP1   V1 = OPAMP2   W1 = OPAMP4
+ *   电机 2: U2 = OPAMP3   V2 = OPAMP6   W2 = OPAMP5
+ *   (M2 不是顺序的 4/5/6 —— 早期按顺序假设导致 M2 电流反馈指错相, 详见
+ *    board_config.h 第 6 节)
+ *
+ * 同相输入按 BldcClampDouble.ioc 的引脚:
+ *   OPAMP1 = PA7(VINP2)   OPAMP2 = PB0(VINP2)   OPAMP3 = PB13(VINP1)
+ *   OPAMP4 = PB11(VINP2)  OPAMP5 = PC3(VINP2)   OPAMP6 = PB12(VINP0)
+ *
+ * PgaConnect 必须为 NO(旧板实测结论): 选 IO0 会把内部增益网络的下端
+ * 引到 VINM0 引脚, 与板上外挂的反馈电阻互相干扰, 实际增益远超设定值
+ * 导致输出饱和。选 NO 后增益网络全走内部, VINM0 引脚与运放断开。
+ * ========================================================================== */
+static void OPAMP_InitOne(OPAMP_HandleTypeDef *h, OPAMP_TypeDef *inst,
+                          uint32_t vinp)
+{
+  h->Instance = inst;
+  h->Init.PowerMode = OPAMP_POWERMODE_NORMALSPEED;
+  h->Init.Mode = OPAMP_PGA_MODE;
+  h->Init.NonInvertingInput = vinp;
+  h->Init.InternalOutput = ENABLE;      /* 输出内部送 ADC, VOUT 引脚让给其它功能 */
+  h->Init.TimerControlledMuxmode = OPAMP_TIMERCONTROLLEDMUXMODE_DISABLE;
+  h->Init.PgaConnect = OPAMP_PGA_CONNECT_INVERTINGINPUT_NO;
+  h->Init.PgaGain = OPAMP_PGA_GAIN_8_OR_MINUS_7;
+  h->Init.UserTrimming = OPAMP_TRIMMING_FACTORY;
+  if (HAL_OPAMP_Init(h) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
 void MX_OPAMP1_Init(void)
 {
-
-  /* USER CODE BEGIN OPAMP1_Init 0 */
-
-  /* USER CODE END OPAMP1_Init 0 */
-
-  /* USER CODE BEGIN OPAMP1_Init 1 */
-
-  /* USER CODE END OPAMP1_Init 1 */
-  hopamp1.Instance = OPAMP1;
-  hopamp1.Init.PowerMode = OPAMP_POWERMODE_NORMALSPEED;
-  hopamp1.Init.Mode = OPAMP_PGA_MODE;
-  hopamp1.Init.NonInvertingInput = OPAMP_NONINVERTINGINPUT_IO0;
-  // 必须为DISABLE：ADC1注入通道用的是 ADC_CHANNEL_3 = PA2，而PA2正是OPAMP1_VOUT引脚。
-  // 若设为ENABLE，运放输出只走内部通道(ADC1_IN13)，PA2不被驱动，ADC读到的是悬空电平(实测恒为0)。
-  hopamp1.Init.InternalOutput = DISABLE;
-  hopamp1.Init.TimerControlledMuxmode = OPAMP_TIMERCONTROLLEDMUXMODE_DISABLE;
-  // 必须为_NO：选IO0会把内部增益网络的下端引出到VINM0(PA3)，而PA3上外挂着
-  // R9(1K)到GND、R7(20K)到运放输出，两套反馈网络互相干扰，实际增益远超设定值导致输出饱和。
-  // 选_NO后增益网络全部走内部，PA3与运放断开，外部R7/R9不参与。
-  hopamp1.Init.PgaConnect = OPAMP_PGA_CONNECT_INVERTINGINPUT_NO;
-  hopamp1.Init.PgaGain = OPAMP_PGA_GAIN_8_OR_MINUS_7;  // 增益16会使 16×0.2V偏置=3.2V 顶到电源轨饱和，改8后零电流输出≈1.6V
-  hopamp1.Init.UserTrimming = OPAMP_TRIMMING_FACTORY;
-  if (HAL_OPAMP_Init(&hopamp1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN OPAMP1_Init 2 */
-
-  /* USER CODE END OPAMP1_Init 2 */
-
+  OPAMP_InitOne(&hopamp1, OPAMP1, OPAMP_NONINVERTINGINPUT_IO2);   /* PA7  */
 }
-/* OPAMP2 init function */
+
 void MX_OPAMP2_Init(void)
 {
-
-  /* USER CODE BEGIN OPAMP2_Init 0 */
-
-  /* USER CODE END OPAMP2_Init 0 */
-
-  /* USER CODE BEGIN OPAMP2_Init 1 */
-
-  /* USER CODE END OPAMP2_Init 1 */
-  hopamp2.Instance = OPAMP2;
-  hopamp2.Init.PowerMode = OPAMP_POWERMODE_NORMALSPEED;
-  hopamp2.Init.Mode = OPAMP_PGA_MODE;
-  hopamp2.Init.NonInvertingInput = OPAMP_NONINVERTINGINPUT_IO0;
-  // 必须为DISABLE：ADC2注入通道用的是 ADC_CHANNEL_3 = PA6，而PA6正是OPAMP2_VOUT引脚。原因同OPAMP1。
-  hopamp2.Init.InternalOutput = DISABLE;
-  hopamp2.Init.TimerControlledMuxmode = OPAMP_TIMERCONTROLLEDMUXMODE_DISABLE;
-  hopamp2.Init.PgaConnect = OPAMP_PGA_CONNECT_INVERTINGINPUT_NO;  // 原因同OPAMP1
-  hopamp2.Init.PgaGain = OPAMP_PGA_GAIN_8_OR_MINUS_7;  // 增益16会使 16×0.2V偏置=3.2V 顶到电源轨饱和，改8后零电流输出≈1.6V
-  hopamp2.Init.UserTrimming = OPAMP_TRIMMING_FACTORY;
-  if (HAL_OPAMP_Init(&hopamp2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN OPAMP2_Init 2 */
-
-  /* USER CODE END OPAMP2_Init 2 */
-
+  OPAMP_InitOne(&hopamp2, OPAMP2, OPAMP_NONINVERTINGINPUT_IO2);   /* PB0  */
 }
-/* OPAMP3 init function */
+
 void MX_OPAMP3_Init(void)
 {
+  OPAMP_InitOne(&hopamp3, OPAMP3, OPAMP_NONINVERTINGINPUT_IO1);   /* PB13 */
+}
 
-  /* USER CODE BEGIN OPAMP3_Init 0 */
+void MX_OPAMP4_Init(void)
+{
+  OPAMP_InitOne(&hopamp4, OPAMP4, OPAMP_NONINVERTINGINPUT_IO2);   /* PB11 */
+}
 
-  /* USER CODE END OPAMP3_Init 0 */
+void MX_OPAMP5_Init(void)
+{
+  OPAMP_InitOne(&hopamp5, OPAMP5, OPAMP_NONINVERTINGINPUT_IO2);   /* PC3  */
+}
 
-  /* USER CODE BEGIN OPAMP3_Init 1 */
-
-  /* USER CODE END OPAMP3_Init 1 */
-  hopamp3.Instance = OPAMP3;
-  hopamp3.Init.PowerMode = OPAMP_POWERMODE_NORMALSPEED;
-  hopamp3.Init.Mode = OPAMP_PGA_MODE;
-  hopamp3.Init.NonInvertingInput = OPAMP_NONINVERTINGINPUT_IO0;
-  // 必须为DISABLE：ADC1注入Rank2用的是 ADC_CHANNEL_12 = PB1，而PB1正是OPAMP3_VOUT引脚。原因同OPAMP1。
-  hopamp3.Init.InternalOutput = DISABLE;
-  hopamp3.Init.TimerControlledMuxmode = OPAMP_TIMERCONTROLLEDMUXMODE_DISABLE;
-  hopamp3.Init.PgaConnect = OPAMP_PGA_CONNECT_INVERTINGINPUT_NO;  // 原因同OPAMP1
-  hopamp3.Init.PgaGain = OPAMP_PGA_GAIN_8_OR_MINUS_7;  // 增益16会使 16×0.2V偏置=3.2V 顶到电源轨饱和，改8后零电流输出≈1.6V
-  hopamp3.Init.UserTrimming = OPAMP_TRIMMING_FACTORY;
-  if (HAL_OPAMP_Init(&hopamp3) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN OPAMP3_Init 2 */
-
-  /* USER CODE END OPAMP3_Init 2 */
-
+void MX_OPAMP6_Init(void)
+{
+  OPAMP_InitOne(&hopamp6, OPAMP6, OPAMP_NONINVERTINGINPUT_IO0);   /* PB12 */
 }
 
 void HAL_OPAMP_MspInit(OPAMP_HandleTypeDef* opampHandle)
 {
-
   GPIO_InitTypeDef GPIO_InitStruct = {0};
+
   if(opampHandle->Instance==OPAMP1)
   {
-  /* USER CODE BEGIN OPAMP1_MspInit 0 */
-
-  /* USER CODE END OPAMP1_MspInit 0 */
-
     __HAL_RCC_GPIOA_CLK_ENABLE();
-    /**OPAMP1 GPIO Configuration
-    PA1     ------> OPAMP1_VINP
-    PA3     ------> OPAMP1_VINM0
-    */
-    GPIO_InitStruct.Pin = GPIO_PIN_1|GPIO_PIN_3;
+    /* PA7 ------> OPAMP1_VINP, PA3 ------> OPAMP1_VINM0 */
+    GPIO_InitStruct.Pin = GPIO_PIN_7|GPIO_PIN_3;
     GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
-
-  /* USER CODE BEGIN OPAMP1_MspInit 1 */
-
-  /* USER CODE END OPAMP1_MspInit 1 */
   }
   else if(opampHandle->Instance==OPAMP2)
   {
-  /* USER CODE BEGIN OPAMP2_MspInit 0 */
-
-  /* USER CODE END OPAMP2_MspInit 0 */
-
     __HAL_RCC_GPIOA_CLK_ENABLE();
-    /**OPAMP2 GPIO Configuration
-    PA5     ------> OPAMP2_VINM0
-    PA7     ------> OPAMP2_VINP
-    */
-    GPIO_InitStruct.Pin = GPIO_PIN_5|GPIO_PIN_7;
-    GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
-    GPIO_InitStruct.Pull = GPIO_NOPULL;
-    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
-
-  /* USER CODE BEGIN OPAMP2_MspInit 1 */
-
-  /* USER CODE END OPAMP2_MspInit 1 */
-  }
-  else if(opampHandle->Instance==OPAMP3)
-  {
-  /* USER CODE BEGIN OPAMP3_MspInit 0 */
-
-  /* USER CODE END OPAMP3_MspInit 0 */
-
     __HAL_RCC_GPIOB_CLK_ENABLE();
-    /**OPAMP3 GPIO Configuration
-    PB0     ------> OPAMP3_VINP
-    PB2     ------> OPAMP3_VINM0
-    */
-    GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_2;
+    /* PB0 ------> OPAMP2_VINP, PA5 ------> OPAMP2_VINM0 */
+    GPIO_InitStruct.Pin = GPIO_PIN_0;
     GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
     HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /* USER CODE BEGIN OPAMP3_MspInit 1 */
+    GPIO_InitStruct.Pin = GPIO_PIN_5;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+  }
+  else if(opampHandle->Instance==OPAMP3)
+  {
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    /* PB13 ------> OPAMP3_VINP, PB2 ------> OPAMP3_VINM0 */
+    GPIO_InitStruct.Pin = GPIO_PIN_13|GPIO_PIN_2;
+    GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+  }
+  else if(opampHandle->Instance==OPAMP4)
+  {
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    /* PB11 ------> OPAMP4_VINP, PB10 ------> OPAMP4_VINM0 */
+    GPIO_InitStruct.Pin = GPIO_PIN_11|GPIO_PIN_10;
+    GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+  }
+  else if(opampHandle->Instance==OPAMP5)
+  {
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    /* PC3 ------> OPAMP5_VINP, PB15 ------> OPAMP5_VINM0 */
+    GPIO_InitStruct.Pin = GPIO_PIN_3;
+    GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /* USER CODE END OPAMP3_MspInit 1 */
+    GPIO_InitStruct.Pin = GPIO_PIN_15;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+  }
+  else if(opampHandle->Instance==OPAMP6)
+  {
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+    /* PB12 ------> OPAMP6_VINP, PA1 ------> OPAMP6_VINM0 */
+    GPIO_InitStruct.Pin = GPIO_PIN_12;
+    GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+    GPIO_InitStruct.Pin = GPIO_PIN_1;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
   }
 }
 
 void HAL_OPAMP_MspDeInit(OPAMP_HandleTypeDef* opampHandle)
 {
-
   if(opampHandle->Instance==OPAMP1)
   {
-  /* USER CODE BEGIN OPAMP1_MspDeInit 0 */
-
-  /* USER CODE END OPAMP1_MspDeInit 0 */
-
-    /**OPAMP1 GPIO Configuration
-    PA1     ------> OPAMP1_VINP
-    PA3     ------> OPAMP1_VINM0
-    */
-    HAL_GPIO_DeInit(GPIOA, GPIO_PIN_1|GPIO_PIN_3);
-
-  /* USER CODE BEGIN OPAMP1_MspDeInit 1 */
-
-  /* USER CODE END OPAMP1_MspDeInit 1 */
+    HAL_GPIO_DeInit(GPIOA, GPIO_PIN_7|GPIO_PIN_3);
   }
   else if(opampHandle->Instance==OPAMP2)
   {
-  /* USER CODE BEGIN OPAMP2_MspDeInit 0 */
-
-  /* USER CODE END OPAMP2_MspDeInit 0 */
-
-    /**OPAMP2 GPIO Configuration
-    PA5     ------> OPAMP2_VINM0
-    PA7     ------> OPAMP2_VINP
-    */
-    HAL_GPIO_DeInit(GPIOA, GPIO_PIN_5|GPIO_PIN_7);
-
-  /* USER CODE BEGIN OPAMP2_MspDeInit 1 */
-
-  /* USER CODE END OPAMP2_MspDeInit 1 */
+    HAL_GPIO_DeInit(GPIOB, GPIO_PIN_0);
+    HAL_GPIO_DeInit(GPIOA, GPIO_PIN_5);
   }
   else if(opampHandle->Instance==OPAMP3)
   {
-  /* USER CODE BEGIN OPAMP3_MspDeInit 0 */
-
-  /* USER CODE END OPAMP3_MspDeInit 0 */
-
-    /**OPAMP3 GPIO Configuration
-    PB0     ------> OPAMP3_VINP
-    PB2     ------> OPAMP3_VINM0
-    */
-    HAL_GPIO_DeInit(GPIOB, GPIO_PIN_0|GPIO_PIN_2);
-
-  /* USER CODE BEGIN OPAMP3_MspDeInit 1 */
-
-  /* USER CODE END OPAMP3_MspDeInit 1 */
+    HAL_GPIO_DeInit(GPIOB, GPIO_PIN_13|GPIO_PIN_2);
+  }
+  else if(opampHandle->Instance==OPAMP4)
+  {
+    HAL_GPIO_DeInit(GPIOB, GPIO_PIN_11|GPIO_PIN_10);
+  }
+  else if(opampHandle->Instance==OPAMP5)
+  {
+    HAL_GPIO_DeInit(GPIOC, GPIO_PIN_3);
+    HAL_GPIO_DeInit(GPIOB, GPIO_PIN_15);
+  }
+  else if(opampHandle->Instance==OPAMP6)
+  {
+    HAL_GPIO_DeInit(GPIOB, GPIO_PIN_12);
+    HAL_GPIO_DeInit(GPIOA, GPIO_PIN_1);
   }
 }
 
 /* USER CODE BEGIN 1 */
 
 /* USER CODE END 1 */
-

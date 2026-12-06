@@ -32,9 +32,19 @@ extern "C" {
 
 /* USER CODE END Includes */
 
+/* ---- 电机 A 相电流(OPAMP1/2/3 内部输出) ----
+   ADC1 注入 rank1 = CH13 = OPAMP1_VOUT(U)  —— 与母线电压共用 ADC1 规则通道
+   ADC2 注入 rank1 = CH16 = OPAMP2_VOUT(V)
+   ADC2 注入 rank2 = CH18 = OPAMP3_VOUT(W) */
 extern ADC_HandleTypeDef hadc1;
-
 extern ADC_HandleTypeDef hadc2;
+
+/* ---- 电机 B 相电流(OPAMP4/5/6 内部输出) ----
+   ADC5 注入 rank1 = CH5 = OPAMP4_VOUT(U)
+   ADC5 注入 rank2 = CH3 = OPAMP5_VOUT(V)
+   ADC4 注入 rank1 = CH17 = OPAMP6_VOUT(W) */
+extern ADC_HandleTypeDef hadc4;
+extern ADC_HandleTypeDef hadc5;
 
 /* USER CODE BEGIN Private defines */
 
@@ -42,6 +52,8 @@ extern ADC_HandleTypeDef hadc2;
 
 void MX_ADC1_Init(void);
 void MX_ADC2_Init(void);
+void MX_ADC4_Init(void);
+void MX_ADC5_Init(void);
 
 /* USER CODE BEGIN Prototypes */
 
@@ -52,4 +64,3 @@ void MX_ADC2_Init(void);
 #endif
 
 #endif /* __ADC_H__ */
-

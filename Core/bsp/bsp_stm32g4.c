@@ -26,37 +26,64 @@
 #include <stdio.h>
 #include <stdarg.h>       /* ★ LOG_Printf 用 va_list/vsnprintf */
 
-/* 上游 CubeMX 生成的外设句柄(定义在 adc.c / tim.c / usart.c 里) */
+/* 上游 CubeMX 生成的外设句柄(定义在 adc.c / tim.c / usart.c / opamp.c 里) */
 extern ADC_HandleTypeDef  hadc1;
 extern ADC_HandleTypeDef  hadc2;
+extern ADC_HandleTypeDef  hadc4;
+extern ADC_HandleTypeDef  hadc5;
 extern TIM_HandleTypeDef  htim1;
+extern TIM_HandleTypeDef  htim8;
 extern TIM_HandleTypeDef  htim6;
-extern TIM_HandleTypeDef  htim3;
-extern UART_HandleTypeDef huart2;
-extern DMA_HandleTypeDef  hdma_usart2_tx;
+extern TIM_HandleTypeDef  htim2;
+extern TIM_HandleTypeDef  htim5;
+extern UART_HandleTypeDef huart1;
+extern DMA_HandleTypeDef  hdma_usart1_tx;
 extern OPAMP_HandleTypeDef hopamp1;
 extern OPAMP_HandleTypeDef hopamp2;
 extern OPAMP_HandleTypeDef hopamp3;
+extern OPAMP_HandleTypeDef hopamp4;
+extern OPAMP_HandleTypeDef hopamp5;
+extern OPAMP_HandleTypeDef hopamp6;
 
 /* CubeMX 生成的初始化函数 */
 void SystemClock_Config(void);
 void MX_GPIO_Init(void);
 void MX_ADC1_Init(void);
 void MX_ADC2_Init(void);
+void MX_ADC4_Init(void);
+void MX_ADC5_Init(void);
 void MX_TIM1_Init(void);
+void MX_TIM8_Init(void);
+void MX_TIM2_Init(void);
+void MX_TIM5_Init(void);
 void MX_TIM6_Init(void);
-void MX_TIM3_Init(void);
-void MX_USART2_UART_Init(void);
+void MX_USART1_UART_Init(void);
 void MX_OPAMP1_Init(void);
 void MX_OPAMP2_Init(void);
 void MX_OPAMP3_Init(void);
+void MX_OPAMP4_Init(void);
+void MX_OPAMP5_Init(void);
+void MX_OPAMP6_Init(void);
 
 /* ---- 本文件私有状态 ---- */
-static uint16_t s_adc_iw_raw = 0;      /* ADC1 注入 rank2 = W 相(与 U 同一片 ADC) */
-static uint16_t s_adc_iu_raw = 0;      /* ADC1 注入 rank1 = U 相 */
-static uint16_t s_adc_iv_raw = 0;      /* ADC2 注入 rank1 = V 相 */
-static uint16_t s_vbus_raw   = 0;
-static uint8_t  s_pwm_off_logged = 0;
+typedef struct {
+    uint16_t iu_raw, iv_raw, iw_raw;   /* 三相电流 ADC 原始码 */
+} BSP_AdcRaw_t;
+
+static BSP_AdcRaw_t s_adc_raw[BSP_MOTOR_NUM];
+static uint16_t s_vbus_raw = 0U;
+static uint8_t  s_pwm_off_logged[BSP_MOTOR_NUM] = { 0U, 0U };
+
+/* 每个电机的 PWM 定时器句柄/实例 */
+static TIM_HandleTypeDef *BSP_PwmHandle(uint8_t mot)
+{
+    return (mot == BSP_MOTOR_B) ? &CFG_PWM_B_TIM_HANDLE : &CFG_PWM_A_TIM_HANDLE;
+}
+
+static TIM_TypeDef *BSP_PwmInstance(uint8_t mot)
+{
+    return (mot == BSP_MOTOR_B) ? CFG_PWM_B_TIM : CFG_PWM_A_TIM;
+}
 
 /* ==========================================================================
  * 初始化
@@ -66,17 +93,44 @@ void BSP_Init(void)
     HAL_Init();
     SystemClock_Config();          /* 170MHz: HSE + PLL(见文件末尾), APB1/2 = 85MHz */
 
-    /* 顺序有意义: GPIO 先配好(霍尔 EXTI), TIM3 的输入捕获要在其后追加 AF 复用 */
     MX_GPIO_Init();
-    MX_ADC1_Init();
-    MX_ADC2_Init();
-    MX_TIM1_Init();
-    MX_TIM6_Init();
-    MX_TIM3_Init();
-    MX_USART2_UART_Init();
+
+    /* 电流前端(OPAMP)必须先于 ADC 配置: ADC 用的是运放的内部输出通道 */
     MX_OPAMP1_Init();
     MX_OPAMP2_Init();
     MX_OPAMP3_Init();
+    MX_OPAMP4_Init();
+    MX_OPAMP5_Init();
+    MX_OPAMP6_Init();
+
+    MX_ADC1_Init();
+    MX_ADC2_Init();
+    MX_ADC4_Init();
+    MX_ADC5_Init();
+
+    /* ADC 自校准(每片一次)。
+       新板 6 路电流分布在 4 片 ADC 上(U 在 ADC1, V/W 在 ADC2; 电机 B 在 ADC5/ADC4),
+       不校准的话片间增益/偏置差会直接表现成三相电流不平衡。零点仍由
+       App_CalibrateOffsets() 逐相扣除, 这里只消除 ADC 本身的固定误差。 */
+    if ((HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED) != HAL_OK) ||
+        (HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED) != HAL_OK) ||
+        (HAL_ADCEx_Calibration_Start(&hadc4, ADC_SINGLE_ENDED) != HAL_OK) ||
+        (HAL_ADCEx_Calibration_Start(&hadc5, ADC_SINGLE_ENDED) != HAL_OK))
+    {
+        Error_Handler();
+    }
+
+    /* 电机 A */
+    MX_TIM1_Init();
+    /* 电机 B */
+    MX_TIM8_Init();                /* 含 HAL_TIM_MspPostInit(TIM8) */
+    /* 霍尔输入捕获(引脚复用) */
+    MX_TIM2_Init();
+    MX_TIM5_Init();
+    /* VOFA 1kHz 节拍 */
+    MX_TIM6_Init();
+
+    MX_USART1_UART_Init();
 
     SEGGER_RTT_Init();             /* 调试输出(RTT, 不需要串口) */
 
@@ -138,20 +192,23 @@ void BSP_Prof_Take(BSP_Prof_t *out)
 /* ==========================================================================
  * 功率级(PWM)
  * ========================================================================== */
-void BSP_PWM_Start(void)
+void BSP_PWM_Start(uint8_t mot)
 {
-    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
-    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
-    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
-    HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_1);
-    HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_2);
-    HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_3);
+    TIM_HandleTypeDef *h = BSP_PwmHandle(mot);
+
+    HAL_TIM_PWM_Start(h, TIM_CHANNEL_1);
+    HAL_TIM_PWM_Start(h, TIM_CHANNEL_2);
+    HAL_TIM_PWM_Start(h, TIM_CHANNEL_3);
+    HAL_TIMEx_PWMN_Start(h, TIM_CHANNEL_1);
+    HAL_TIMEx_PWMN_Start(h, TIM_CHANNEL_2);
+    HAL_TIMEx_PWMN_Start(h, TIM_CHANNEL_3);
 }
 
-/* 三相占空比下发。TIM1->ARR 是周期值, CCR 用同一计数范围; 上下桥同时使能。 */
-void BSP_PWM_SetDuty3(float du, float dv, float dw)
+/* 三相占空比下发。ARR 是周期值, CCR 用同一计数范围; 上下桥同时使能。 */
+void BSP_PWM_SetDuty3(uint8_t mot, float du, float dv, float dw)
 {
-    uint32_t arr = CFG_PWM_TIM->ARR + 1U;
+    TIM_TypeDef *tim = BSP_PwmInstance(mot);
+    uint32_t arr = tim->ARR + 1U;
 
     if (du < 0.0f) du = 0.0f;
     if (du > CFG_PWM_MAX_DUTY) du = CFG_PWM_MAX_DUTY;
@@ -160,57 +217,76 @@ void BSP_PWM_SetDuty3(float du, float dv, float dw)
     if (dw < 0.0f) dw = 0.0f;
     if (dw > CFG_PWM_MAX_DUTY) dw = CFG_PWM_MAX_DUTY;
 
-    CFG_PWM_TIM->CCR1 = (uint32_t)(du * (float)arr);
-    CFG_PWM_TIM->CCR2 = (uint32_t)(dv * (float)arr);
-    CFG_PWM_TIM->CCR3 = (uint32_t)(dw * (float)arr);
+    tim->CCR1 = (uint32_t)(du * (float)arr);
+    tim->CCR2 = (uint32_t)(dv * (float)arr);
+    tim->CCR3 = (uint32_t)(dw * (float)arr);
 
-    CFG_PWM_TIM->CCER |= (TIM_CCER_CC1E | TIM_CCER_CC1NE |
-                          TIM_CCER_CC2E | TIM_CCER_CC2NE |
-                          TIM_CCER_CC3E | TIM_CCER_CC3NE);
+    tim->CCER |= (TIM_CCER_CC1E | TIM_CCER_CC1NE |
+                  TIM_CCER_CC2E | TIM_CCER_CC2NE |
+                  TIM_CCER_CC3E | TIM_CCER_CC3NE);
 
-    s_pwm_off_logged = 0;         /* 下次关断可以再报一次 */
+    s_pwm_off_logged[mot] = 0U;   /* 下次关断可以再报一次 */
 }
 
 /* 关断三相输出。日志只在每次"开→关"跳变时打一条, 免得故障态反复刷屏。 */
-void BSP_PWM_Off(void)
+void BSP_PWM_Off(uint8_t mot)
 {
-    CFG_PWM_TIM->CCR1 = 0;
-    CFG_PWM_TIM->CCR2 = 0;
-    CFG_PWM_TIM->CCR3 = 0;
-    CFG_PWM_TIM->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC1NE |
-                           TIM_CCER_CC2E | TIM_CCER_CC2NE |
-                           TIM_CCER_CC3E | TIM_CCER_CC3NE);
+    TIM_TypeDef *tim = BSP_PwmInstance(mot);
 
-    if (!s_pwm_off_logged) {
-        LOGD("[PWM] MotorAllOff\r\n");
-        s_pwm_off_logged = 1;
+    tim->CCR1 = 0;
+    tim->CCR2 = 0;
+    tim->CCR3 = 0;
+    tim->CCER &= ~(TIM_CCER_CC1E | TIM_CCER_CC1NE |
+                   TIM_CCER_CC2E | TIM_CCER_CC2NE |
+                   TIM_CCER_CC3E | TIM_CCER_CC3NE);
+
+    if (!s_pwm_off_logged[mot]) {
+        LOGD("[PWM] M%u MotorAllOff\r\n", (unsigned)(mot + 1U));
+        s_pwm_off_logged[mot] = 1U;
     }
 }
 
 /* ==========================================================================
  * 采样
  * ========================================================================== */
-void BSP_ADC_StartCurrentSampling(void)
+void BSP_ADC_StartCurrentSampling(uint8_t mot)
 {
-    /* 注入通道(相电流)用中断方式在 20kHz 触发, 回调里跑 FOC 控制环 */
-    HAL_ADCEx_InjectedStart_IT(&hadc1);
-    HAL_ADCEx_InjectedStart_IT(&hadc2);
-    HAL_ADC_Start(&hadc1);        /* 规则通道(母线电压), 仅使能, 由 BSP_ADC_ReadVbusVolts 软件触发 */
+    /* 注入通道(相电流)用中断方式在 20kHz 触发, 回调里跑 FOC 控制环。
+       电机 A: ADC1(U1) + ADC2(V1 + 占位)   电机 B: ADC4(V2) + ADC5(占位 + W2) */
+    if (mot == BSP_MOTOR_B) {
+        HAL_ADCEx_InjectedStart_IT(&CFG_ADC_B_HANDLE_W);
+        HAL_ADCEx_InjectedStart_IT(&CFG_ADC_B_HANDLE_V);
+    } else {
+        HAL_ADCEx_InjectedStart_IT(&CFG_ADC_A_HANDLE_U);
+        HAL_ADCEx_InjectedStart_IT(&CFG_ADC_A_HANDLE_V);
+        /* 规则通道(母线电压), 仅使能, 由 BSP_ADC_ReadVbusVolts 软件触发 */
+        HAL_ADC_Start(&CFG_ADC_A_HANDLE_U);
+    }
 }
 
-void BSP_ADC_GetCurrentRaw(uint16_t *u, uint16_t *v, uint16_t *w)
+/* 返回三相原始码。未被采样的那一相**不写**(恒为 0), 见 board_config.h 的
+   CFG_MEAS_PHASES_x —— 调用方必须先看掩码, 缺的那相用基尔霍夫推出。 */
+void BSP_ADC_GetCurrentRaw(uint8_t mot, uint16_t *u, uint16_t *v, uint16_t *w)
 {
-    if (u) *u = s_adc_iu_raw;
-    if (v) *v = s_adc_iv_raw;
-    if (w) *w = s_adc_iw_raw;
+    if (mot >= BSP_MOTOR_NUM) { mot = BSP_MOTOR_A; }
+
+    if (u) *u = s_adc_raw[mot].iu_raw;
+    if (v) *v = s_adc_raw[mot].iv_raw;
+    if (w) *w = s_adc_raw[mot].iw_raw;
 }
 
 /* 三相电流运放前端: 必须在 ADC 采样之前启动, 否则采到的是悬空电平(实测恒 0) */
-void BSP_Analog_Start(void)
+void BSP_Analog_Start(uint8_t mot)
 {
-    HAL_OPAMP_Start(&hopamp1);
-    HAL_OPAMP_Start(&hopamp2);
-    HAL_OPAMP_Start(&hopamp3);
+    if (mot == BSP_MOTOR_B) {
+        HAL_OPAMP_Start(&hopamp4);
+        HAL_OPAMP_Start(&hopamp5);
+        HAL_OPAMP_Start(&hopamp6);
+    } else {
+        HAL_OPAMP_Start(&hopamp1);
+        HAL_OPAMP_Start(&hopamp2);
+        HAL_OPAMP_Start(&hopamp3);
+    }
 }
 
 /* 母线电压: ADC1 规则通道。ADC1 已被注入通道占用, HAL_ADC_Start() 会返回
@@ -240,11 +316,19 @@ uint16_t BSP_ADC_GetVbusRaw(void)
 /* ==========================================================================
  * 数字霍尔引脚
  * ========================================================================== */
-uint8_t BSP_Hall_ReadSector(uint8_t *u, uint8_t *v, uint8_t *w)
+uint8_t BSP_Hall_ReadSector(uint8_t mot, uint8_t *u, uint8_t *v, uint8_t *w)
 {
-    uint8_t hu = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_U_PORT, CFG_HALL_U_PIN);
-    uint8_t hv = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_V_PORT, CFG_HALL_V_PIN);
-    uint8_t hw = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_W_PORT, CFG_HALL_W_PIN);
+    uint8_t hu, hv, hw;
+
+    if (mot == BSP_MOTOR_B) {
+        hu = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_B_U_PORT, CFG_HALL_B_U_PIN);
+        hv = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_B_V_PORT, CFG_HALL_B_V_PIN);
+        hw = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_B_W_PORT, CFG_HALL_B_W_PIN);
+    } else {
+        hu = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_A_U_PORT, CFG_HALL_A_U_PIN);
+        hv = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_A_V_PORT, CFG_HALL_A_V_PIN);
+        hw = (uint8_t)HAL_GPIO_ReadPin(CFG_HALL_A_W_PORT, CFG_HALL_A_W_PIN);
+    }
 
     if (u) *u = hu;
     if (v) *v = hv;
@@ -580,30 +664,40 @@ uint8_t BSP_WaveTimer_Start(void)
  * HAL 中断回调 —— 只做"搬运 + 转调应用层钩子", 不含任何控制逻辑
  * ========================================================================== */
 
-/* 相电流采样完成(每个 PWM 周期两次: ADC1、ADC2)。
-   ADC1 先回(读 U/W 两相), ADC2 后回(读 V 相) ⇒ 在 ADC2 这一拍算完三相电流,
-   再通知应用层跑 20kHz 控制环。 */
+/* 相电流采样完成。每台电机由同一个 PWM 定时器的 OC4REF 同时触发两片 ADC:
+     · 电机 A: ADC1(1 rank = U1) 先回, ADC2(2 rank, rank1 = V1) 后回
+     · 电机 B: ADC4(1 rank = V2) 先回, ADC5(2 rank, rank2 = W2) 后回
+   后者完成时本电机需要的两相都到齐 ⇒ 在该回调里跑对应电机的 20kHz 控制环。
+   另一个 rank 是时序占位(见 board_config.h), 数值直接丢弃。 */
 void HAL_ADCEx_InjectedConvCpltCallback(ADC_HandleTypeDef *hadc)
 {
-    if (hadc->Instance == CFG_ADC_CUR_HANDLE_A.Instance) {
-        s_adc_iu_raw = (uint16_t)HAL_ADCEx_InjectedGetValue(&CFG_ADC_CUR_HANDLE_A,
-                                                            ADC_INJECTED_RANK_1);
-        s_adc_iw_raw = (uint16_t)HAL_ADCEx_InjectedGetValue(&CFG_ADC_CUR_HANDLE_A,
-                                                            ADC_INJECTED_RANK_2);
-    } else if (hadc->Instance == CFG_ADC_CUR_HANDLE_B.Instance) {
-        s_adc_iv_raw = (uint16_t)HAL_ADCEx_InjectedGetValue(&CFG_ADC_CUR_HANDLE_B,
-                                                            ADC_INJECTED_RANK_1);
-        /* ★ 中断负载率: 包住整个 20kHz 控制环(霍尔轮询 + FOC 位置/电流环) */
+    if (hadc->Instance == CFG_ADC_A_HANDLE_U.Instance) {
+        s_adc_raw[BSP_MOTOR_A].iu_raw =
+            (uint16_t)HAL_ADCEx_InjectedGetValue(&CFG_ADC_A_HANDLE_U, ADC_INJECTED_RANK_1);
+    } else if (hadc->Instance == CFG_ADC_A_HANDLE_V.Instance) {
+        s_adc_raw[BSP_MOTOR_A].iv_raw =
+            (uint16_t)HAL_ADCEx_InjectedGetValue(&CFG_ADC_A_HANDLE_V, ADC_INJECTED_RANK_1);
         {
             uint32_t t0 = DWT->CYCCNT;
-            App_OnCurrentSample();          /* 三相都到齐了 ⇒ 跑控制环 */
+            App_OnCurrentSample(BSP_MOTOR_A);   /* U1+V1 都到齐了 ⇒ 跑控制环 */
+            BSP_Prof_RecordIsr(DWT->CYCCNT - t0);
+        }
+    } else if (hadc->Instance == CFG_ADC_B_HANDLE_V.Instance) {
+        s_adc_raw[BSP_MOTOR_B].iv_raw =
+            (uint16_t)HAL_ADCEx_InjectedGetValue(&CFG_ADC_B_HANDLE_V, ADC_INJECTED_RANK_1);
+    } else if (hadc->Instance == CFG_ADC_B_HANDLE_W.Instance) {
+        s_adc_raw[BSP_MOTOR_B].iw_raw =
+            (uint16_t)HAL_ADCEx_InjectedGetValue(&CFG_ADC_B_HANDLE_W, ADC_INJECTED_RANK_2);
+        {
+            uint32_t t0 = DWT->CYCCNT;
+            App_OnCurrentSample(BSP_MOTOR_B);   /* V2+W2 都到齐了 ⇒ 跑控制环 */
             BSP_Prof_RecordIsr(DWT->CYCCNT - t0);
         }
     }
 }
 
-/* 霍尔边沿: 边沿检测已改成 20kHz 轮询(见 sensor_hall.c), EXTI 这条路径必须停用,
-   否则同一个跳变会被计两次(扇区序号一次加 2 = 位置整体跑掉)。 */
+/* 霍尔边沿: 边沿检测已改成 20kHz 轮询(见 sensor_hall.c)。本板没有 EXTI 中断,
+   保留这个弱回调的空实现只是为了让 HAL_GPIO_EXTI_IRQHandler 有落点。 */
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
     (void)GPIO_Pin;

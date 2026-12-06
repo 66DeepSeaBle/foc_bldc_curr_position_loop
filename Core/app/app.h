@@ -22,8 +22,8 @@ void App_Init(void);
 void App_Loop(void);
 
 /* ---- 中断钩子: 由 bsp 里的 HAL 回调转调, 应用层不直接进中断 ---- */
-void App_OnCurrentSample(void);   /* 20kHz: 三相电流到齐 ⇒ 传感器轮询 + 控制环 */
-void App_OnWaveTick(void);        /* 1kHz : VOFA 波形一帧 */
+void App_OnCurrentSample(uint8_t mot); /* 20kHz: 该电机三相电流到齐 ⇒ 传感器轮询 + 控制环 */
+void App_OnWaveTick(void);        /* 1kHz : VOFA 波形一帧(当前选中的电机) */
 
 #ifdef __cplusplus
 }

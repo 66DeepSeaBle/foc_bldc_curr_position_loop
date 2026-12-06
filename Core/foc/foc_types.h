@@ -192,6 +192,7 @@ typedef struct {
 
 /* ---- SVPWM 输出 ---- */
 typedef struct {
+    uint8_t motor;               /* 电机索引(0/1), 下发给哪一路定时器 */
     float du;                    /* U 相占空比 */
     float dv;                    /* V 相占空比 */
     float dw;                    /* W 相占空比 */
@@ -202,6 +203,7 @@ typedef struct {
 
 /* ---- FOC 配置(由 board_config.h 装配) ---- */
 typedef struct {
+    uint8_t motor_id;            /* ★ 电机索引: 0 = 电机 A, 1 = 电机 B(选 PWM/ADC/霍尔通道用) */
     float pwm_freq;              /* PWM 频率 (Hz) */
     float vref;                  /* ADC 参考电压 (V) */
     float shunt_r;               /* 采样电阻 (Ω) */

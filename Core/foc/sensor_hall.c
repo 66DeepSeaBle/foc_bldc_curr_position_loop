@@ -31,7 +31,7 @@
 static void Hall_Poll(FOC_Control_t *foc)
 {
     uint8_t u = 0U, v = 0U, w = 0U;
-    uint8_t st = BSP_Hall_ReadSector(&u, &v, &w);
+    uint8_t st = BSP_Hall_ReadSector(foc->config.motor_id, &u, &v, &w);
 
     foc->hall.u = u;
     foc->hall.v = v;
