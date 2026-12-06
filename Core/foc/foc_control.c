@@ -299,7 +299,7 @@ static const uint32_t OC_BLANK_TICKS = (100U * FOC_TICKS_PER_MS);   /* = 100ms *
 #define PWM_IDLE_OFF_DEG        4.0f    /* 进入门限: 必须 > DONE_DEG —— 静止读数常停在 2~3° */
 #define PWM_IDLE_OFF_EXIT_DEG   6.0f    /* 退出门限(滞环): 漂出它才重新使能 */
 #define PWM_IDLE_OFF_CUR_A      0.06f   /* |iq_ref| 超它就重新使能 */
-#define PWM_IDLE_OFF_ARM_TICKS  (150U * FOC_TICKS_PER_MS)   /* 零电流持续 150ms 才关断 */
+#define PWM_IDLE_OFF_ARM_TICKS  (100U * FOC_TICKS_PER_MS)   /* 零电流持续 100ms 才关断 */
 /* ★ 2026-12-06 加一条"轨迹已收工且误差很小"的快速静音通道 ---------------------
  * 实测(10kHz 日志): 到点后 `du=0.500` 的三相硬开关还要持续 **约 1000ms** 才关断
  *   —— 因为 `arrived` 要求 |err|<arrive_tol(6°) 连续 500ms, 而收尾时转子会
@@ -583,9 +583,18 @@ void FOC_Control_Init(FOC_Control_t *foc, const FOC_Config_t *config)
              速度环 iq_cap 3.5→1.2A / 1.5→0.5A, kp 0.008→0.004,
              ki 0.05→0.02, 斜坡 2000→1000 eRPM/s。
        目标是"先不撞、不震", 稳了之后再逐级往上加。 */
+    /* ★ 2026-12-06: arrive_tol 6.0→8.0°, arrive_ms 500→200ms。
+       ① 齿槽间距 15.47°, **一半是 7.7°** ⇒ 残差 <8° 时转子本来就停在"离目标更近
+          的那一齿"上, 再拿 1.45A 去推只会跳一整个齿槽(实测 363.02 / 6.74 / 8.49
+          都是这个区间)。所以 <8° 一律算"到位", 静默接受;
+       ② arrive_tol 同时被 POS_ACCEPT_BAND_DEG / POS_HOLD_IN_DEG 夹取, 所以
+          "半个齿距内卡住 ⇒ 静默接受"也自动跟着放宽到 8°, 6~8° 那个"谁也不管"
+          的夹缝就没了;
+       ③ arrive_ms 500 太长: 到点后要它才允许静音, 500ms 全是载波啸叫。实测
+          已经停稳(无边沿)后再等 200ms 足够, 不会误判。 */
     PositionLoop_Init(&foc->position_loop, 1.0f,
                       300.0f, 400.0f,
-                      6.0f, 500U,
+                      8.0f, 200U,
                       500.0f, config->pole_pairs);
 
     /* SVPWM 输出(顺便把死区补偿量算出来) */
@@ -1662,16 +1671,13 @@ static void FOC_Priv_Reset(uint8_t mi)
  *   就让 trim(0.030A/°) 自己去处理 —— 3.3° 时只有 0.1A, 敲不动齿槽,
  *   转子就安静地停在原地, 随后 |v| 降下来由"到位扇力"接手。
  * -------------------------------------------------------------------------- */
-#define POS_TM_TAIL_FF_DEG      6.0f
-/* ★ 2026-12-06: 8.0 → 6.0。
-   实测(10kHz 日志 `0` = 270°→0): 轨迹超时收工时残差正好落在 6.74°,
-   而 8° 门限让收尾前馈完全不动作 ⇒ 位置律又已进"到位死区"撤力
-   ⇒ 卡在 6.74°(`[POS] BLOCKED? ... no hall edge for 811ms`)。
-   为什么降到 6° 是安全的: 齿槽间距 15.47°, **一半是 7.7°** —— 转子离目标
-   <7.7° 时齿槽力矩本身就把转子往目标齿槽里拉, 这时补一颗静摩擦脉冲只会
-   帮它"咬回"目标齿; A2e 那次出问题是在 **3.3°** 处硬推(远超保持力矩)
-   才滑掉整个扇区的, 6~8° 不在那个区间。再叠加 POS_TM_TAIL_STALL_TICKS
-   的堵转门(转子真不动才打), 不会重现 A2e 的方波。 */
+#define POS_TM_TAIL_FF_DEG      8.0f
+/* ★ 2026-12-06: 上一版曾试过 8.0 → 6.0(想修"卡在 6.74°"), 实测**不该降**:
+   1.45A 静摩擦脉冲在 6~8° 处同样会把转子甩过一整个齿槽(15.47°), 反而更差。
+   6~8° 这种"半个齿距"以内的残差, 正确做法是**静默接受**(见 POS_ACCEPT_BAND_DEG
+   与 arrive_tol=8°), 而不是拿 1.45A 去推。
+   实测(t=44565/45074): err=-14.24° 时收尾前馈本该动作; 那次没动作是
+   iq_f*lag 的 bug(已修), 与门限无关。 */
 /* ── 2026-10-25 回退记录：A2e 曾把下面的条件从 `t > Tm` 放宽成
    `(|verr| > 8°) && (|v_eff| < POS_TM_STICK_V_DEG_S=60)`，想让 creep 段用
    静摩擦 1.45A 去顶齿槽。**实测失败，已永久放弃**，原因：
@@ -1703,6 +1709,10 @@ static void FOC_Priv_Reset(uint8_t mi)
  *   不会重现 A2e 的失控; |verr| > 8° 的内层门限也保持不变。
  * -------------------------------------------------------------------------- */
 #define POS_TM_TAIL_STALL_TICKS (100U * FOC_TICKS_PER_MS)
+/* ★ 2026-12-06 轨迹"认输"门: 规划时间已过 + 转子停稳超过它 + 残差在一个齿距内
+   ⇒ 结束轨迹(见 FOC_DoPositionLoop 里的 giveup)。250ms = 收尾前馈打完一颗
+   脉冲的观察窗口: 推动了会有边沿(计时重来), 推不动就该收工。 */
+#define POS_TM_GIVEUP_TICKS     (250U * FOC_TICKS_PER_MS)
 #define POS_TM_END_QUIET_TICKS  (120U * FOC_TICKS_PER_MS) /* ★ cal30: 60→120ms 无霍尔边沿才结束
                                              等效“已慢于 **~129°/s**”—— 这是关键:
                                              60ms 只等效 <258°/s, 而实测到位余速
@@ -2590,7 +2600,18 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
                 uint8_t quiet = ((foc->tick - foc->hall.edge_tick) >
                                  POS_TM_END_QUIET_TICKS) ? 1U : 0U;
                 uint8_t done  = (quiet && (fabsf(err) < POS_TM_DONE_DEG)) ? 1U : 0U;
-                if ((done != 0U) || (t > (Tm + 1.20f))) {
+                /* ★ 2026-12-06 让路规则: 规划时间已过 + 转子**真的停住**一段时间
+                   + 残差已在一个齿距(15.47°)以内 ⇒ 认输收工, 别再磨。
+                   实测(t=42435/47639): 残差 0.52° 却因为 > DONE_DEG(0.5) 判不了
+                   done ⇒ 轨迹一直挂到 `Tm+1.2s`; 期间 `s_tm_active=1` 会堵住
+                   静音通道 ⇒ 到点后还要嗡 1~3 秒。
+                   有了这条, 最坏情况从 1.2s 缩到 250ms 量级; 若收尾前馈真的把
+                   转子推动了, 会产生霍尔边沿 ⇒ quiet=0 ⇒ 计时自动重来, 不影响
+                   正常的"掉队后拉回来"。 */
+                uint8_t giveup = ((t > Tm) && quiet &&
+                                  ((foc->tick - foc->hall.edge_tick) >
+                                   POS_TM_GIVEUP_TICKS)) ? 1U : 0U;
+                if ((done != 0U) || (giveup != 0U) || (t > (Tm + 0.60f))) {
                     s_tm_active = 0U;
                     s_tm_phase  = 0U;
                     /* ★ 2026-10-24: 只置事件, 由主循环打印(见 s_tm_done_evt 注释)。
@@ -2926,7 +2947,16 @@ static void FOC_DoPositionLoop(FOC_Control_t *foc, float dt_s)
                             float lag = verr / POS_TM_FF_LAG_DEG;
                             if (lag < 0.0f) lag = 0.0f;
                             if (lag > 1.0f) lag = 1.0f;
-                            iq_f *= lag;
+                            /* ⚠ 只缩放**正常巡航前馈**(hw==0)。收尾掉队前馈(hw==2)的
+                               方向是 sign(verr), 正常工作点恰恰是 verr<0(转子超在参考
+                               前面) ⇒ 若一起缩放, lag 恒为 0 ⇒ **收尾前馈被彻底关掉**。
+                               实测(t=44565): err=-14.24°(远超 8° 门限)却只有
+                               Iqref=-0.10A ⇒ 死等 800ms 推不动 → 轨迹结束后由
+                               1300mA 的 CREEP 一推, 整个齿槽弹过去 = 用户看到的
+                               "等 800ms 又突然动一个齿槽"。 */
+                            if (hw == 0U) {
+                                iq_f *= lag;
+                            }
                             damp_gain *= POS_TM_DAMP_TAIL_MULT;
                         }
                         /* ② 位置微调(弹簧): 有权限驱动也**有权限刹车** */
