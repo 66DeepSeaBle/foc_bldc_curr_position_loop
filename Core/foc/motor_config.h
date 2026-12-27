@@ -63,19 +63,22 @@
    (App_ConfigDefaults() 里按 mot 装配进 FOC_Config_t, 下游全部走 config 字段)。
 
    ⚠⚠ 临时测试开关: CFG_M2_NEW_MOTOR_TEMP
-       1 = 电机 2 用新电机(1 对极 / 1.45Ω)  —— 只为验证双电机能同时跑
-       0 = 两台都用上面的基准(42BLH90)      —— 原状态
+       1 = 电机 2 用新电机(20 对极 / 1.45Ω)  —— 只为验证双电机能同时跑
+       0 = 两台都用上面的基准(42BLH90)       —— 原状态
      测完把它改回 0 重新编译 = 完全恢复, 不用动任何别的文件。
-     注意: 新电机 1 对极 + 3 霍尔 ⇒ 1 扇区 = 60° 机械(基准是 15.47°), 停转时位置
-     读数就量化到扇区中心, POS_ACCEPT_BAND_DEG(8°) 这类门槛对它不成立 —— 这一版
-     只能验"能使能/能转/不报故障", 到位精度别当指标。 */
+     注意: 新电机 20 对极 + 3 霍尔 ⇒ 1 扇区 = 60/20 = 3° 机械(基准是 15.47°),
+     POS_ACCEPT_BAND_DEG(8°) 这类按 15.47° 齿槽定的门槛对它不成立 —— 这一版只能
+     验"能使能/能转/不报故障", 到位精度别当指标。 */
 #define CFG_M2_NEW_MOTOR_TEMP     1
 
 #define CFG_M1_POLE_PAIRS         CFG_MOTOR_POLE_PAIRS
 #define CFG_M1_RS_OHM             CFG_MOTOR_RS_OHM
 #define CFG_M1_HALL_DIR_REV       CFG_HALL_DIR_REV
 #if (CFG_M2_NEW_MOTOR_TEMP != 0)
-#define CFG_M2_POLE_PAIRS         1U
+/* ★ 2026-12-27 实测(不是 1 对极!): 当前 pp=1 时发 t3600(=10 个电周期)轴只转
+   ~180° ⇒ 10/0.5 = 20 对极; 交叉验证: 'c' 手动盘轴一圈数到 114 个霍尔边沿
+   = 19 个电周期(≈0.95 圈, 手转得不整) ⇒ 也是 ~20。 */
+#define CFG_M2_POLE_PAIRS         20U
 #define CFG_M2_RS_OHM             1.45f
 /* ★ 2026-12-27(实测): 新电机 I-F 拖转(正向)时霍尔报 -106eRPM ⇒ 霍尔相序与驱动
    方向相反 ⇒ dir_rev 要 0。不改它的话闭环一接手就把矢量反着转, 转子被锁死:

@@ -24,7 +24,13 @@
 
 /* 轮询参数(原样沿用 main.c 里的实机调好的值) */
 #define HALL_POLL_MIN_DT_TICKS   (0.0002f * (float)FOC_CTRL_HZ)  /* 边沿最小间隔 200µs 防抖 */
-#define HALL_POLL_MAX_ERPM       3000.0f    /* 速度上限 */
+#define HALL_POLL_MAX_ERPM       3000.0f    /* 速度上限(eRPM) —— 基准(pp=4)时的下限 */
+/* ★ 2026-12-27: 这个上限是**电转速**(eRPM)。同样的机械速度, 极对数越大 eRPM 越高:
+   pp=20 时 3000eRPM 只对应 900°/s 机械, 而定时轨迹的 v_cruise 已经到 1115°/s
+   ⇒ 测速会被限幅卡住(位置外推也跟着封顶)。改成"机械上限换算 + 不低于原下限":
+   pp=4: max(3000, 3000*4/6=2000) = 3000(与原来完全一致);
+   pp=20: max(3000, 10000) = 10000。 */
+#define HALL_POLL_MAX_MECH_DEG_S 3000.0f
 #define HALL_POLL_DT_S           1.5e-5f    /* 50µs 的一拍(含余量) */
 
 /* 每个控制周期: 读三路霍尔电平 → 合成扇区 → 交给观测器做边沿检测/测速 */
@@ -32,15 +38,18 @@ static void Hall_Poll(FOC_Control_t *foc)
 {
     uint8_t u = 0U, v = 0U, w = 0U;
     uint8_t st = BSP_Hall_ReadSector(foc->config.motor_id, &u, &v, &w);
+    float clamp_erpm = HALL_POLL_MAX_MECH_DEG_S
+                       * (float)foc->config.pole_pairs / 6.0f;
 
     foc->hall.u = u;
     foc->hall.v = v;
     foc->hall.w = w;
+    if (clamp_erpm < HALL_POLL_MAX_ERPM) { clamp_erpm = HALL_POLL_MAX_ERPM; }
 
     (void)AngleObserver_PollHall(&foc->angle, &foc->hall, st, foc->tick,
                                  foc->config.pwm_freq,
                                  HALL_POLL_MIN_DT_TICKS,
-                                 HALL_POLL_MAX_ERPM,
+                                 clamp_erpm,
                                  HALL_POLL_DT_S);
 }
 
