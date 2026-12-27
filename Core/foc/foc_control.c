@@ -3004,7 +3004,17 @@ static void FOC_PosTrajLaw(FOC_Control_t *foc, float err, float pos_now_deg,
                            期望(按日志数值): Iqref 从 +0.47A 变成约 -0.5A,
                            冲过齿槽的 15.48° 应降到 5° 上下。------------------------- */
                         if (t > (ta + tc + td)) {
-                            float lag = verr / POS_TM_FF_LAG_DEG;
+                            /* ★★ 2026-12-27: `lag` 必须按**运动方向**取, 不能直接拿 verr。
+                               verr = ref − pos 的符号随 s_tm_sgn 翻:
+                                 sgn=+1: 转子落后参考 ⇒ verr>0 ⇒ lag=1 ⇒ 满前馈 ✓
+                                 sgn=−1: 转子落后参考 ⇒ verr<0 ⇒ 旧式 lag=clamp(verr/2)=**0**
+                                         ⇒ 整个逼近段前馈被压成 0, 只剩 trim 的 0.03A/°。
+                               实测(3600→0, fw 2026-12-27n): 卡在 29.21° 时
+                                 tv(verr)=−15.2 ff=0.00 tr=−0.12 ⇒ 推不动齿槽 → 轨迹
+                                 走完(tm 9→8)也没动 → 只能靠 hw==2/破黏脉冲救 ⇒ 停 7.9°
+                                 (正好压在 arrive_tol 8° 边上)。
+                               改成 sgn·verr 后两个方向完全对称。 */
+                            float lag = ((float)s_tm_sgn) * verr / POS_TM_FF_LAG_DEG;
                             if (lag < 0.0f) lag = 0.0f;
                             if (lag > 1.0f) lag = 1.0f;
                             /* ⚠ 只缩放**正常巡航前馈**(hw==0)。收尾掉队前馈(hw==2)的
