@@ -371,9 +371,11 @@ extern const Sensor_Driver_t g_sensor;   /* 由 CFG_SENSOR_TYPE 编译期二选�
 - `Poll()` **有副作用**，只在 `App_OnCurrentSample()` 里调一次
 - 其余 `Get*()` **只读**，随便在哪调；若它们也推进观测器，一个周期里会重复外推，位置就漂了
 
-### 7.3 `board_config.h` —— 唯一的功能配置文件
+### 7.3 `board_config.h` / `motor_config.h` —— 两个配置文件
 
-11 个分节：
+★ 2026-12-06 起拆成两个（见第 8 节）：
+
+* `Core/bsp/board_config.h`（**板级/硬件**，8 个分节）：
 
 | 节 | 内容 |
 |---|---|
@@ -381,13 +383,20 @@ extern const Sensor_Driver_t g_sensor;   /* 由 CFG_SENSOR_TYPE 编译期二选�
 | 2 | 传感器选择（HALL / ENCODER） |
 | 3 | 串口（实例、引脚、AF、DMA、波特率） |
 | 4 | 功率级 / PWM（频率、死区、最大占空比） |
-| 5 | ADC 句柄分配 |
-| 6 | 定时器任务（TIM6 = 波形节拍，TIM3 = 霍尔时间戳） |
+| 5 | ADC 句柄分配 / 实测相（`CFG_MEAS_PHASES_*`） |
+| 6 | 定时器任务（TIM6 = 波形节拍，TIM2/TIM5 = 霍尔输入捕获） |
 | 7 | 霍尔引脚 |
-| 8 | 电机 / 硬件标定（极对数、R、shunt、增益、极性、分压比） |
-| 9 | 控制默认参数（对齐/起步电流、斜坡） |
-| 10 | 自检测试参数 |
-| 11 | 日志节流周期 |
+| 8 | 日志节流周期 |
+
+* `Core/foc/motor_config.h`（**电机 + 控制**，无任何 HAL 依赖）：
+
+| 节 | 内容 |
+|---|---|
+| 1 | 电机数量 |
+| 2 | 电机本体标定（极对数、相电阻、霍尔方向、霍尔扇区表来源）+ 由极对数推导的换算常数 |
+| 3 | 相电流采样链路（shunt、PGA 增益、极性、分压比） |
+| 4 | 保护 / 启动 / 电流环增益（`CFG_CURR_LOOP_KP/KI` 由相电阻推导） |
+| 5 | 自检快捷键用的测试参数 |
 
 ---
 
@@ -395,7 +404,8 @@ extern const Sensor_Driver_t g_sensor;   /* 由 CFG_SENSOR_TYPE 编译期二选�
 
 | 想改什么 | 改哪 | 备注 |
 |---|---|---|
-| 引脚 / 串口 / 采样电阻 / 极对数 / 分压比 | `Core/bsp/board_config.h` | 改完要重编 |
+| 引脚 / 串口 / 采样电阻 / 分压比 | `Core/bsp/board_config.h` | 改完要重编 |
+| 极对数 / 相电阻 / 霍尔方向 / 电流环增益 | `Core/foc/motor_config.h` | **换电机只改这个文件**（见 9.3） |
 | 日志频率 | `board_config.h` 第 11 节 `CFG_LOG_*_MS` | |
 | 日志级别 | `Core/Inc/log.h` 的 `LOG_MIN_LEVEL` | INFO 默认编译掉 |
 | 轨迹/前馈/破黏/到位静音等调参量 | `foc_control.c` **顶部 `POS_TM_*` / `PWM_IDLE_OFF_*` 宏区** | 这是调参主战场 |
@@ -422,9 +432,28 @@ extern const Sensor_Driver_t g_sensor;   /* 由 CFG_SENSOR_TYPE 编译期二选�
 
 ### 9.3 换电机
 
-只改 `board_config.h` 第 9 节：`CFG_MOTOR_POLE_PAIRS` / `CFG_MOTOR_RS_OHM` /
-`CFG_SHUNT_R_OHM` / `CFG_OPAMP_GAIN` / `CFG_CURRENT_SIGN` / `CFG_VBUS_DIVIDER`。
-然后重新做零电流标定与 `ALIGN`。
+**只改 `Core/foc/motor_config.h`**（2026-12-06 从 `board_config.h` 拆出来的电机/控制参数
+文件，不含任何 HAL；`board_config.h` 只管引脚/外设/句柄）：
+
+| 项 | 宏 | 说明 |
+|---|---|---|
+| 极对数 | `CFG_MOTOR_POLE_PAIRS` | 改它 ⇒ 三个换算常数自动跟着变：`CFG_MECH_DEG_S_PER_ERPM` / `CFG_ERPM_PER_MECH_DEG_S`（=6/pp）、`CFG_SECTOR_DEG_MECH`（=60/pp 机械度/扇区） |
+| 相电阻 | `CFG_MOTOR_RS_OHM` | 改它 ⇒ 电流环 PI 自动推导（`CFG_CURR_LOOP_KP = 0.46·R/Vbus`，`KI = KP·30`） |
+| 霍尔相序 | `CFG_HALL_DIR_REV` | 方向反了也可以运行期按 `D` 键切换 |
+| 霍尔扇区表 | `CFG_HALL_TABLE_MEASURED` | `1`=用 `angle_observer.c` 里的实测表（当前电机）；`0`=用理想 60° 均分表（换电机/换霍尔板先这样起步） |
+| 采样链路 | `CFG_SHUNT_R_OHM` / `CFG_OPAMP_GAIN` / `CFG_CURRENT_SIGN` / `CFG_VBUS_DIVIDER` | 换的是同一块板就不用动 |
+| 保护/启动 | `CFG_OVER_CURRENT_A` / `CFG_ALIGN_CURRENT_A` / `CFG_STARTUP_CURRENT_A` / `CFG_STARTUP_HZ` | 按新电机额定电流复核 |
+
+改完重编 → 重新做**零电流标定**与 **`ALIGN`**（霍尔零点与方向由 ALIGN 自动标定/吸收）。
+
+⚠ **仍需实测整定、无法自动推导**的量（都在 `foc_control.c` 顶部的 `POS_*` 宏区）：
+`POS_TM_K_DEG_S2_PER_A`（1A≈多少 °/s²，观测器模型系数）、`POS_TM_FRIC_STATIC_A` /
+`POS_TM_FRIC_SLIDE_A`（破黏/滑动摩擦等效电流），以及一批以「1 个齿槽 = 15.47° 机械」
+为单位定的门槛（`arrive_tol`、`POS_ACCEPT_BAND_DEG`、`POS_HOLD_IN/OUT_DEG`、
+`POS_SOFT_ZONE_DEG`、`POS_TM_APPROACH_GUARD_DEF_DEG` …）。极对数变了扇区宽度就会变
+（`pp=1` ⇒ 60°/扇区），这些门槛必须按新扇区宽重新推。`POS_SECTOR_DEG` 已改为
+`CFG_SECTOR_DEG_MECH × POS_SECTOR_MEAS_MULT`，换电机没有实测数据时把
+`POS_SECTOR_MEAS_MULT` 设 1.0 即可。
 
 > **电流反馈相序反了怎么办**：现象是"一给命令就猛震一下 + 过流 `0x0001`"，
 > 日志里 `[FAULT] iu≈0 / iv=−I / iw=+I`（纯 −β 矢量）。这是电流反馈指错了相，

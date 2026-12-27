@@ -563,8 +563,12 @@ void FOC_Control_Init(FOC_Control_t *foc, const FOC_Config_t *config)
          电流越过 6A 过流门限 → 进 FAULT);
          kp=0.02 -> 环路增益 ≈1.6, 仍偏高且 ki=0.0005 时积分几乎不工作(静差大).
        取 kp=0.010(环路增益 ≈0.8, 稳定且不过冲), ki=0.30(1A 误差下 0.3 duty/s,
-       约 0.2s 补足静差; 积分零点 ki/kp=30rad/s 远低于电流环带宽, 不会振). */
-    CurrentLoop_Init(&foc->current_loop, 0.010f, 0.300f, 0.45f, 0.0f, 0.0f);
+       约 0.2s 补足静差; 积分零点 ki/kp=30rad/s 远低于电流环带宽, 不会振).
+       ★ 2026-12-27: 这两个数不再写死, 改由 motor_config.h 按相电阻推导
+       (CFG_CURR_LOOP_KP = CFG_CURR_LOOP_GAIN*R/Vbus, CFG_CURR_LOOP_KI = kp*30);
+       R=0.52/24V 时算出 0.00997 / 0.299, 与原来手调的 0.010 / 0.300 一致。 */
+    CurrentLoop_Init(&foc->current_loop, CFG_CURR_LOOP_KP, CFG_CURR_LOOP_KI,
+                     0.45f, 0.0f, 0.0f);
 
     /* 速度环参数
        ki 原来 0.20 太大: 霍尔边沿任何时候都可能给出几百~上千 eRPM 的瞬时值,
@@ -1158,7 +1162,12 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
        才算"真的在动"(s_pos_move); 否则环路把速度当 0 用。
        转子停在扇区边界时读数会以 ±半个扇区来回跳, 单窗口挡不住,
        连续 3 个窗口挡得住 —— 真运动必然满足, 抖动不满足。 */
-#define POS_SECTOR_DEG       15.467f  /* 1 个霍尔扇区 = 15.47°机械 */
+/* ★ 2026-12-27: 扇区宽度改为由极对数推导(CFG_SECTOR_DEG_MECH = 60/pp), 不再写死 15.467。
+   POS_SECTOR_MEAS_MULT = 实测平均扇区 / 理论扇区 = 15.467 / 15.0 = 1.0312 ——
+   实测值比理论(4 对极 ⇒ 15.0°)宽 3%, 保留它以免改动现有标定。
+   换电机时: 没有实测数据就设 1.0, 让 POS_SECTOR_DEG 直接等于理论扇区宽。 */
+#define POS_SECTOR_MEAS_MULT 1.0312f
+#define POS_SECTOR_DEG       (CFG_SECTOR_DEG_MECH * POS_SECTOR_MEAS_MULT)  /* 1 个霍尔扇区的机械宽度 */
 #define POS_WIN_N0_MAX_DEG   8.0f     /* 10ms 窗口内 0 条边沿时的最大可信位移 */
 /* ★★ 2026-10-11t 动/静判定改用"扇区序号净变化"(替代 10-11r 的 50ms 位置差+连续3窗)
    --------------------------------------------------------------------
@@ -2485,7 +2494,7 @@ static uint8_t FOC_PosInput_Update(FOC_Control_t *foc, float dt_s,
         uint32_t dtk = foc->tick - s_pos_vdiff_tick;
         if (dtk >= (10U * FOC_TICKS_PER_MS)) {               /* 10ms 窗口 */
             float dth   = pos_now_deg - s_pos_vdiff_deg;
-            float v_pos = dth / (float)dtk * (float)FOC_CTRL_HZ / 1.5f;   /* deg/s → eRPM */
+            float v_pos = dth / (float)dtk * (float)FOC_CTRL_HZ * CFG_ERPM_PER_MECH_DEG_S;   /* deg/s → eRPM */
             float maxj  = (s_pos_win10_edges == 0U)
                               ? POS_WIN_N0_MAX_DEG
                               : (((float)s_pos_win10_edges + 0.7f) * POS_SECTOR_DEG);
@@ -2550,7 +2559,8 @@ static uint8_t FOC_PosInput_Update(FOC_Control_t *foc, float dt_s,
             }
             s_pos_flying = (s_pos_fly_cnt >= 2U) ? 1U : 0U;
             s_pos_v_sect = (float)dsect * POS_SECTOR_DEG
-                           / ((float)dtk / (float)FOC_CTRL_HZ) / 1.5f;   /* 诊断(eRPM) */
+                           / ((float)dtk / (float)FOC_CTRL_HZ)
+                           * CFG_ERPM_PER_MECH_DEG_S;   /* 诊断(eRPM) */
         }
     }
 
@@ -3166,7 +3176,7 @@ static void FOC_PosTrajLaw(FOC_Control_t *foc, float err, float pos_now_deg,
                             if (s_tm_vobs < -POS_TM_OBS_VMAX_DEG_S) s_tm_vobs = -POS_TM_OBS_VMAX_DEG_S;
                         }
                     }
-                    *v_tgt = v_eff / 1.5f;    /* 仅供积分开闸/日志参考(不用作电流) */
+                    *v_tgt = v_eff * CFG_ERPM_PER_MECH_DEG_S;    /* 仅供积分开闸/日志参考(不用作电流) */
                     /* ★★ 2026-10-11ap: 轨迹期间位置积分与爬行状态一律清零 ——
                        轨迹律是唯一权威, 不许"破齿槽助手"再叠上来。 */
                     s_pos_integ   = 0.0f;
@@ -4190,13 +4200,17 @@ static void FOC_DoOpenLoop(FOC_Control_t *foc, float dt_s)
             LOGD("[OL] DC test: duty=%.4f vb=%.1fV -> Vph_amp=%.2fV | DMM across V-W should read %.2fV\r\n",
                  foc->ol_v_amp, foc->current.vbus, v_volts,
                  1.7320508f * v_volts);
-            LOGD("[OL] DC test: |I|avg=%.2fA (iu=%.2f iv=%.2f iw=%.2f) => R_eq=%.2fohm  [real R=0.52ohm]\r\n",
-                 foc->ol_dc_amp, iu_avg, iv_avg, iw_avg, foc->ol_dc_r);
-            if (foc->ol_dc_r > 1.5f) {
-                LOGW("[OL] => R_eq >> 0.52ohm: the commanded voltage is NOT reaching the motor\r\n");
+            LOGD("[OL] DC test: |I|avg=%.2fA (iu=%.2f iv=%.2f iw=%.2f) => R_eq=%.2fohm  [real R=%.2fohm]\r\n",
+                 foc->ol_dc_amp, iu_avg, iv_avg, iw_avg, foc->ol_dc_r,
+                 (double)CFG_MOTOR_RS_OHM);
+            /* 判据按相电阻的相对倍数给(原来写死 1.5 / 0.25 是 0.52Ω 的 2.88× / 0.48×) */
+            if (foc->ol_dc_r > (CFG_MOTOR_RS_OHM * 2.88f)) {
+                LOGW("[OL] => R_eq >> %.2fohm: the commanded voltage is NOT reaching the motor\r\n",
+                     (double)CFG_MOTOR_RS_OHM);
                 LOGW("[OL] => check HIGH-SIDE gate drive / bootstrap (scope HO vs phase) - not a current-sense issue\r\n");
-            } else if (foc->ol_dc_r < 0.25f) {
-                LOGW("[OL] => R_eq << 0.52ohm: current reading is too SMALL (sensing gain/shunt wrong)\r\n");
+            } else if (foc->ol_dc_r < (CFG_MOTOR_RS_OHM * 0.48f)) {
+                LOGW("[OL] => R_eq << %.2fohm: current reading is too SMALL (sensing gain/shunt wrong)\r\n",
+                     (double)CFG_MOTOR_RS_OHM);
             }
             foc->ol_phase      = 3U;
             foc->ol_phase_tick = 0U;

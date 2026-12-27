@@ -3,11 +3,19 @@
   * @brief   角度观测器实现(数字霍尔: 扇区 + 扇区内插值 + 模型外推)
   */
 #include "angle_observer.h"
+#include "motor_config.h"   /* CFG_HALL_TABLE_MEASURED (扇区表来源开关) */
 #include <math.h>
 
 /* ---- 扇区中心角(电角度 rad, h1~h6; 实测标定值) ----
    ⚠ 这张表和 SECTOR_HALFWIDTH 是"实测标定"结果, 不是理论的 60° 均分。
-      改霍尔接线 / 换电机后必须重新标定, 否则位置读数与电流矢量会整体偏移。 */
+      改霍尔接线 / 换电机后必须重新标定, 否则位置读数与电流矢量会整体偏移。
+
+   ★ 2026-12-27: 表按 motor_config.h 的 CFG_HALL_TABLE_MEASURED 二选一编译 ——
+     1 = 下面这张实测表(当前电机); 0 = 理想 60° 均分表(换电机起步用, 见 #else)。
+     两张表的**扇区环序相同**(h4 30° → h6 90° → h2 150° → h3 210° → h1 270° →
+     h5 330°, 与实测表的排序一致) ⇒ 下面的 FWD_NEXT / BWD_NEXT / RING_* 三张
+     环序表**不需要**跟着切换。 */
+#if (CFG_HALL_TABLE_MEASURED != 0)
 static const float SECTOR_CENTER[8] = {
     0.0f,           // 0 非法扇区(未用)
     4.79092880f,    // h1 274.500�
@@ -31,6 +39,31 @@ static const float SECTOR_HALFWIDTH[8] = {
     0.58148553f,    // h6 33.317�
     0.52359878f     // 7 非法, 取 30° 兜底
 };
+#else
+/* ---- 理想 60° 均分(CFG_HALL_TABLE_MEASURED=0) ----
+   换电机/换霍尔板时先用它跑通: 扇区中心 30/90/150/210/270/330 电角度, 半宽一律 30°。
+   绝对相位(零点)由 ALIGN 末尾的 AngleObserver_CalibrateOffsetAtZero() 自动吸收,
+   所以这里只需要"相对间隔"正确即可; 扇区宽度不均(non-60°)的那部分误差只能靠
+   实测表修正 —— 见 CFG_HALL_TABLE_MEASURED 的说明。 */
+static const float SECTOR_CENTER[8] = {
+    0.0f,
+    4.71238898f,    // h1 270°
+    2.61799388f,    // h2 150°
+    3.66519143f,    // h3 210°
+    0.52359878f,    // h4  30°
+    5.75958653f,    // h5 330°
+    1.57079633f,    // h6  90°
+    0.0f
+};
+
+#define SECTOR_HALFWIDTH_IDEAL   0.52359878f   /* 30° */
+
+static const float SECTOR_HALFWIDTH[8] = {
+    SECTOR_HALFWIDTH_IDEAL, SECTOR_HALFWIDTH_IDEAL, SECTOR_HALFWIDTH_IDEAL,
+    SECTOR_HALFWIDTH_IDEAL, SECTOR_HALFWIDTH_IDEAL, SECTOR_HALFWIDTH_IDEAL,
+    SECTOR_HALFWIDTH_IDEAL, SECTOR_HALFWIDTH_IDEAL
+};
+#endif
 
 /* ---- 正/反方向的相邻扇区表 ----
    FWD_NEXT[prev] = 正转时的下一个扇区; BWD_NEXT[prev] = 反转时的下一个。

@@ -1006,12 +1006,12 @@ void App_OnWaveTick(void)
         VOFA_Send5(iu,                                   /* ch1 原始  */
                    s_viu,                                /* ch2 滤波  */
                    s.iq_ref_applied,                     /* ch3 指令 */
-                   s.pos_erpm * 1.5f,                    /* ch4 vsp   */
+                   s.pos_erpm * CFG_MECH_DEG_S_PER_ERPM, /* ch4 vsp   */
                    s.mech_deg);                          /* ch5 Pos   */
 #else
         (void)s_viu;
         VOFA_Send5(iu, iv, iw,
-                   s.pos_erpm * 1.5f,
+                   s.pos_erpm * CFG_MECH_DEG_S_PER_ERPM,
                    s.mech_deg);
 #endif
     }
