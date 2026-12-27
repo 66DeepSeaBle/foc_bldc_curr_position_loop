@@ -1051,6 +1051,17 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
 /* ★★ 2026-10-11ah 9→13: 死区一旦进入(hl=1)就**不该**被半个扇区的读数
    抖动叫醒 —— 恰恰是它把 Tgt=0 那一份日志救成了完全安静的(hl=1/Iqref=0.00/
    dte 一直涨)。13 < 一格齿槽(15.47) ⇒ 真的丢了一格仍然会醒过来修。 */
+/* ★★ 2026-12-28c 退出死区的门限要按"本台电机的扇区宽"算:
+      hold_out = min(POS_HOLD_OUT_DEG, POS_HOLD_OUT_FRAC × 扇区)
+    上面的 13° 本来就是"0.84 × M1 的 15.47° 扇区"。换成 pp=20 的 M2 后:
+      · 进入死区已跟着 arrive_tol 缩到 2°(|err|<2°)  ← 之前就有的夹取
+      · 退出却还是写死的 13°(= 4 个扇区!)
+      ⇒ 2~13° 成了"既不出力也不判到位"的夹缝: 实测(28b 日志) M2 落点
+        err=-2.84° 时 hl=1 / ps=3(SETTLE 撤力) / arr=0, PWM 静音后
+        **永远不修**, 只剩 `[POS] BLOCKED? err=2841mdeg` 报警刷屏。
+    现在: M1 min(13, 0.84×15.47=13.0)=13.0 ⇒ 与原来逐位相同(不动手感);
+          M2 min(13, 0.84×3.09=2.60)=2.60 ⇒ 残差 >2.6° 就退出死区重新出力。 */
+#define POS_HOLD_OUT_FRAC    0.84f
 #define POS_HOLD_OUT_DEG     13.0f/* 进入死区前 "|err| 连续在容差内" 的时长. 用**时间**而不是瞬时速度判断
    "停下来了没有" —— 因为本机速度反馈在目标附近全是尖刺, 用不了。
    飞掠(300~600°/s)穿过 ±6° 只停 ~40ms, 而真停住会持续几百ms ✓ 区分得开。 */
@@ -2848,6 +2859,9 @@ static void FOC_PosGateUpdate(FOC_Control_t *foc, float err)
             if (foc->position_loop.arrive_tol_deg < hold_in) {
                 hold_in = foc->position_loop.arrive_tol_deg;
             }
+            /* ★ 2026-12-28c: 退出门限同样跟着本台电机的扇区宽缩(见 POS_HOLD_OUT_FRAC) */
+            float hold_out = POS_SECTOR_DEG_M(foc->config.pole_pairs) * POS_HOLD_OUT_FRAC;
+            if (hold_out > POS_HOLD_OUT_DEG) hold_out = POS_HOLD_OUT_DEG;
             if (fabsf(err) < hold_in) {
                 if (s_pos_hold_in_tick == 0U) s_pos_hold_in_tick = foc->tick;
                 if ((foc->tick - s_pos_hold_in_tick) > POS_HOLD_SETTLE_TICKS) {
@@ -2856,7 +2870,7 @@ static void FOC_PosGateUpdate(FOC_Control_t *foc, float err)
             } else {
                 s_pos_hold_in_tick = 0U;
             }
-            if (s_pos_hold && fabsf(err) > POS_HOLD_OUT_DEG) {
+            if (s_pos_hold && fabsf(err) > hold_out) {
                 s_pos_hold = 0U;          /* 真跑掉一个齿槽以上才重新介入 */
             }
         }

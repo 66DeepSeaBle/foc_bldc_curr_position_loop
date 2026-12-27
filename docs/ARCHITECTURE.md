@@ -471,6 +471,13 @@ extern const Sensor_Driver_t g_sensor;   /* 由 CFG_SENSOR_TYPE 编译期二选�
 `CFG_SECTOR_DEG_MECH × POS_SECTOR_MEAS_MULT`，换电机没有实测数据时把
 `POS_SECTOR_MEAS_MULT` 设 1.0 即可。
 
+> ★ 2026-12-28c 已按「本台电机的扇区宽」参数化的两个门槛（其余仍在 `foc_control.c` 里
+> 以 15.47° 为基准写死，换电机时要一并复核）：
+> - 到位死区**退出**门限 `POS_HOLD_OUT_DEG` → `min(13°, 0.84 × POS_SECTOR_DEG_M(pp))`
+>   （M1 仍是 13°，M2 变成 2.60°）。原来写死 13°，而进入门限已被 `arrive_tol` 夹到 2°，
+>   于是 M2 在 2~13° 之间是「既不出力也不判到位」的夹缝 —— 实测落到 err=−2.84° 时
+>   `hl=1 / ps=3(SETTLE 撤力) / arr=0`，PWM 静音后永远不修，只剩 `[POS] BLOCKED?` 报警。
+
 > **电流反馈相序反了怎么办**：现象是"一给命令就猛震一下 + 过流 `0x0001`"，
 > 日志里 `[FAULT] iu≈0 / iv=−I / iw=+I`（纯 −β 矢量）。这是电流反馈指错了相，
 > 把电流环变成了正反馈。改 [board_config.h 第 6 节](../Core/bsp/board_config.h) 的
