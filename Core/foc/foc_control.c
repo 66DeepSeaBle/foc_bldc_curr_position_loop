@@ -617,7 +617,7 @@ void FOC_Control_Init(FOC_Control_t *foc, const FOC_Config_t *config)
           已经停稳(无边沿)后再等 200ms 足够, 不会误判。 */
     PositionLoop_Init(&foc->position_loop, 1.0f,
                       300.0f, 400.0f,
-                      8.0f, 200U,
+                      config->arrive_tol_deg, 200U,
                       500.0f, config->pole_pairs);
 
     /* SVPWM 输出(顺便把死区补偿量算出来) */
@@ -1388,7 +1388,11 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
    ⚠ 0.0f = 关闭，完全回到原来的 2/9 : 3/9 : 2/9 : 2/9 固定比例。
    本值只影响**定时轨迹**(数字键 / z / t<deg>)，不影响普通位置律。
    ------------------------------------------------------------------ */
-#define POS_TM_ACC_TIME_MAX_S   0.5f
+/* ★ 2026-12-27w: 0.5 → **0.8**(用户要求: 加减速再柔和一点)。
+   ⚠ 注意 2026-11-22 的 A/B 记录是 0.8 手感不如 0.5(见上面的历史注释) ——
+     那次是"起步低速区停留更长=更卡顿"; 这次动因是 27v 日志里 M1 `max|Iqref|`
+     1.63→1.95A、drive 贴满 3.00A(掉队 35.7°)。若手感回退, 直接改回 0.5f 即可。 */
+#define POS_TM_ACC_TIME_MAX_S   0.8f
 /* ★ 2026-12-27v: 逼近段(creep)时长上限(秒)。
    原来 tapp = 2/9·T 无上限 ⇒ `t36000`(T=81s) 的逼近段 **18 s / 250°**: 参考以
    28→0°/s 慢爬 250°, 而 Stribeck 前馈在 28°/s 只有 0.41A(M2)/0.71A(M1) < 破黏

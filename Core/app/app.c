@@ -33,7 +33,7 @@
 
 /* 固件版本标签: 开机打一次, 并跟着 [ADCR] 每秒打一次 —— 只截日志中段也能确认
    跑的是哪一版(反复吃过"烧的不是当前源码"的亏)。 */
-#define FW_BUILD_TAG  "2026-12-27v G474 dual 10k creepcap"
+#define FW_BUILD_TAG  "2026-12-27w G474 dual 10k tol+acc"
 
 /* 零电流标定采样点数 */
 #define APP_CAL_SAMPLES   128U
@@ -136,6 +136,7 @@ static void App_ConfigDefaults(uint8_t mot, FOC_Config_t *config)
     config->tm_fric_slide_a   = (mot == 0U) ? CFG_M1_TM_FRIC_SLIDE_A   : CFG_M2_TM_FRIC_SLIDE_A;
     config->tm_ff_lag_deg     = (mot == 0U) ? CFG_M1_TM_FF_LAG_DEG     : CFG_M2_TM_FF_LAG_DEG;
     config->tm_vapp_deg_s     = (mot == 0U) ? CFG_M1_TM_VAPP_DEG_S     : CFG_M2_TM_VAPP_DEG_S;
+    config->arrive_tol_deg    = (mot == 0U) ? CFG_M1_ARRIVE_TOL_DEG    : CFG_M2_ARRIVE_TOL_DEG;
     config->hall_offset_deg = 0.0f;
     config->overcurrent_amp = CFG_OVER_CURRENT_A;
     config->align_current   = CFG_ALIGN_CURRENT_A;
@@ -161,11 +162,11 @@ static void App_PrintCalib(void)
          c->op_gain, (int)c->pole_pairs, c->rs_ohm,
          (int)c->hall_dir_rev,
          c->align_current, c->startup_current);
-    LOGD("[FW] M%u tm: K=%.0fdeg/s2/A fric=%.2f/%.2fA lag=%.2fdeg vapp=%.1fdeg/s\r\n",
+    LOGD("[FW] M%u tm: K=%.0fdeg/s2/A fric=%.2f/%.2fA lag=%.2fdeg vapp=%.1fdeg/s arrive_tol=%.1fdeg\r\n",
          (unsigned)(s_cur + 1U),
          (double)c->tm_k_deg_s2_per_a, (double)c->tm_fric_static_a,
          (double)c->tm_fric_slide_a, (double)c->tm_ff_lag_deg,
-         (double)c->tm_vapp_deg_s);
+         (double)c->tm_vapp_deg_s, (double)c->arrive_tol_deg);
 }
 
 /* ==========================================================================

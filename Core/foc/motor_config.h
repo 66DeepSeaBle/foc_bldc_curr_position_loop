@@ -81,6 +81,12 @@
 #define CFG_M1_TM_FRIC_SLIDE_A    0.35f      /* 滑动摩擦等效电流 */
 #define CFG_M1_TM_FF_LAG_DEG      2.0f       /* 逼近段前馈 lag 门限(机械°) */
 #define CFG_M1_TM_VAPP_DEG_S      28.0f      /* 逼近段起始速度(机械°/s) */
+/* 到位容差(机械°)。原来是 foc_control.c 里写死的 8.0°(= 15.47° 齿槽的一半);
+   20 对极的 M2 只有 3°/扇区, 8° 相当于 2.7 个扇区 ⇒ 差 6° 就判"到位"静音
+   (实测落点 29994.06 / 目标 30000)。M2 取 2°(≈ 2/3 扇区)。
+   ⚠ 这个值同时被 POS_ACCEPT_BAND_DEG / POS_HOLD_IN_DEG 夹取(取小者), 所以改它
+     这些"无声接受带/静默死区"会跟着收。 */
+#define CFG_M1_ARRIVE_TOL_DEG     8.0f
 #if (CFG_M2_NEW_MOTOR_TEMP != 0)
 /* ★ 2026-12-27 实测(不是 1 对极!): 当前 pp=1 时发 t3600(=10 个电周期)轴只转
    ~180° ⇒ 10/0.5 = 20 对极; 交叉验证: 'c' 手动盘轴一圈数到 114 个霍尔边沿
@@ -105,6 +111,7 @@
 #define CFG_M2_TM_FRIC_SLIDE_A    0.20f
 #define CFG_M2_TM_FF_LAG_DEG      0.4f
 #define CFG_M2_TM_VAPP_DEG_S      28.0f
+#define CFG_M2_ARRIVE_TOL_DEG     2.0f      /* 20 对极: 1 扇区 3°, 取 2°(约 2/3 扇区) */
 #else
 #define CFG_M2_POLE_PAIRS         CFG_MOTOR_POLE_PAIRS
 #define CFG_M2_RS_OHM             CFG_MOTOR_RS_OHM
@@ -114,6 +121,7 @@
 #define CFG_M2_TM_FRIC_SLIDE_A    CFG_M1_TM_FRIC_SLIDE_A
 #define CFG_M2_TM_FF_LAG_DEG      CFG_M1_TM_FF_LAG_DEG
 #define CFG_M2_TM_VAPP_DEG_S      CFG_M1_TM_VAPP_DEG_S
+#define CFG_M2_ARRIVE_TOL_DEG     CFG_M1_ARRIVE_TOL_DEG
 #endif
 
 /* ---- 霍尔扇区表来源 -------------------------------------------------------
