@@ -1642,6 +1642,14 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
  * -------------------------------------------------------------------------- */
 #define POS_RUNAWAY_MARGIN_DEG  3600.0f  /* 10 圈余量(2026-10-25: 2160→3600) */
 #define POS_RUNAWAY_MIN_DEG     720.0f   /* 绝对下限(2 圈) */
+/* ★ 2026-12-27: "飞车"那道门原来是写死的 1500eRPM —— 那是**电转速**, 换算成机械
+   速度是 1500×6/pp: pp=4 → 2250°/s(远高于 800°/s 速度带, 只有真飞车才中);
+   pp=20 → 只有 450°/s, 比定时轨迹的 v_cruise(788~1115°/s)还低 ⇒ 正常动作就
+   被误判: 实测 fw 2026-12-27s 的 t360 走一半 `[POS] RUNAWAY: |vsp|=3074eRPM
+   -> FAULT 0x0011`(那时机械速度只有 922°/s)。
+   现在按机械上限折算: pp=4 → 仍是 1500eRPM(逐位不变), pp=20 → 7500eRPM。 */
+#define POS_RUNAWAY_V_MECH_DEG_S  2250.0f
+#define POS_RUNAWAY_V_ERPM(pp)    (POS_RUNAWAY_V_MECH_DEG_S * (float)(pp) / 6.0f)
 
 /* 每台电机的内部状态恢复默认值(只由 FOC_Control_Init 调一次)。
    共享的力矩档/速度档不在这里, 见 FOC_App_Init。 */
@@ -2610,7 +2618,7 @@ static uint8_t FOC_PosInput_Update(FOC_Control_t *foc, float dt_s,
             return 0U;
         }
     }
-    if (fabsf(s_pos_erpm_filt) > 1500.0f) {
+    if (fabsf(s_pos_erpm_filt) > POS_RUNAWAY_V_ERPM(foc->config.pole_pairs)) {
         s_pos_fast_cnt++;
         if (s_pos_fast_cnt > (200U * FOC_TICKS_PER_MS)) {
             LOGW("[POS] RUNAWAY: |vsp|=%deRPM -> FAULT\r\n", (int)s_pos_erpm_filt);
