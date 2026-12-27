@@ -104,11 +104,21 @@ static float GetSectorCenter(uint8_t state, uint8_t dir_rev)
    dir_rev=1 时递增顺序(按下面两表的入口边界角排):
      h5(0.03°) → h1(54.97°) → h3(116.04°) → h2(176.23°) → h6(231.47°) → h4(298.10°)
      ⇒ RING[h5]=0, RING[h1]=1, RING[h3]=2, RING[h2]=3, RING[h6]=4, RING[h4]=5.
-   dir_rev=0 时 theta 与扇区的对应镜像了 ⇒ 环序反向: 直接查下面第二张表。
+   dir_rev=0 时用未镜像的表, 入口边界角:
+     h4(0.00°) → h6(61.90°) → h2(128.53°) → h3(183.77°) → h1(243.97°) → h5(305.03°)
+     ⇒ RING[h4]=0, RING[h6]=1, RING[h2]=2, RING[h3]=3, RING[h1]=4, RING[h5]=5.
+   ⚠⚠ 2026-12-27 修正: RING_REV0 原来是 {0,0,4,5,2,1,3,0}, 与上面这组入口边界角
+      整体差 2 个扇区(×60°=120°, 而且环序在 r=1→2 处跨 360°) ⇒ 位置式
+      `pos = 360·turns + 入口角` 一过那个跨点就整跳 360°。实测(新电机,
+      dir_rev=0): 相邻扇区 h3↔h1 来回时 Pos 在 −60.17° 与 +421.10° 之间跳
+      (差 481.27° = 360 + 60.2), jp 计数几十毫秒涨 8~10, 环路被这假读数
+      逼着 ±1.25A 来回砸 ⇒ 转子只在两个扇区之间摆。
+      dir_rev=1 一直是生产配置(RING_REV1 正确), dir_rev=0 这条分支从没跑过,
+      所以这个错一直没暴露。
    ⚠ 环序必须沿"theta 递增"(而不是沿物理 FWD 链), 因为位置环的正方向就是
    theta 增大的方向 —— 这样“位置增量”与“闭环命令正负”天然一致。 */
 static const uint8_t RING_REV1[8] = { 0U, 1U, 3U, 2U, 5U, 0U, 4U, 0U };
-static const uint8_t RING_REV0[8] = { 0U, 0U, 4U, 5U, 2U, 1U, 3U, 0U };
+static const uint8_t RING_REV0[8] = { 0U, 4U, 2U, 3U, 0U, 5U, 1U, 0U };
 
 static int32_t RingOfState(uint8_t h, uint8_t dir_rev)
 {
@@ -243,6 +253,7 @@ void AngleObserver_OnHallEdge(Angle_Observer_t *obs, Hall_State_t *hall,
     uint8_t h = hall->state;
     uint32_t dt;
     int8_t dir;
+    int8_t dth;          /* ★ theta 方向(= dir, dir_rev=0 时取反), 见下面的注释 */
     int8_t prev_dir;
 
     if (h == 0 || h == 7) {
@@ -269,6 +280,14 @@ void AngleObserver_OnHallEdge(Angle_Observer_t *obs, Hall_State_t *hall,
         dir = 1;
     }
 
+    /* ★★ 2026-12-27: `dir`(FWD 表方向) 与 "theta 在往哪边走" 只有在 dir_rev=1 时一致。
+       dir_rev=1 ⇒ theta 用镜像表, 递增顺序 == FWD 表顺序 ⇒ dth = dir;
+       dir_rev=0 ⇒ theta 用未镜像表, 递增顺序与 FWD 表**相反** ⇒ dth = -dir。
+       omega / adv 重置 / hall->dir 描述的都是 "theta 方向", 必须用 dth ——
+       否则 dir_rev=0 时测速符号与进角方向全反(力反馈变正反馈)。
+       dir_rev=1 时 dth == dir, 基准机的数值逐位不变。 */
+    dth = (obs->hall_dir_rev != 0U) ? dir : (int8_t)(-dir);
+
     /* ---- 扇区序号累加(2026-10-11c, 位置算法的核心) ----
        位置不再靠“折叠角积分”, 而是“整型扇区序号 + 扇区内进角”, 所以这里
        必须把“跨了几个扇区、往哪边”记准: 相邻跳变的方向由 FWD/BWD 表直接
@@ -292,7 +311,10 @@ void AngleObserver_OnHallEdge(Angle_Observer_t *obs, Hall_State_t *hall,
         if (d >  3) d -= 6;
         if (d < -3) d += 6;
         if (d == 3 || d == -3) {
-            d = (obs->last_dir >= 0) ? 3 : -3;
+            /* last_dir 是 FWD 表方向; 换成 theta 方向再定 ±3(dir_rev=0 时要取反) */
+            int8_t dl = (obs->hall_dir_rev != 0U) ? obs->last_dir
+                                                  : (int8_t)(-obs->last_dir);
+            d = (dl >= 0) ? 3 : -3;
         }
         obs->sect_run += d;
     }
@@ -349,10 +371,10 @@ void AngleObserver_OnHallEdge(Angle_Observer_t *obs, Hall_State_t *hall,
         hall->prev_state     = h;
         hall->edge_tick      = now_tick;
         hall->prev_dt        = 0U;         /* 抖动 ⇒ dt 无意义 */
-        hall->dir            = dir;
+        hall->dir            = dth;
         obs->theta_base      = GetSectorCenter(h, obs->hall_dir_rev);
         obs->theta_halfwidth = SECTOR_HALFWIDTH[h];
-        obs->adv             = -(float)dir * obs->theta_halfwidth;
+        obs->adv             = -(float)dth * obs->theta_halfwidth;
         return;
     }
 
@@ -364,8 +386,8 @@ void AngleObserver_OnHallEdge(Angle_Observer_t *obs, Hall_State_t *hall,
         obs->glitch_cnt++;
         obs->theta_base = GetSectorCenter(h, obs->hall_dir_rev);
         obs->theta_halfwidth = SECTOR_HALFWIDTH[h];
-        obs->adv = -(float)dir * obs->theta_halfwidth;
-        hall->dir = dir;
+        obs->adv = -(float)dth * obs->theta_halfwidth;
+        hall->dir = dth;
         /* ⚠ 2026-10-11c: 这里必须更新 prev_state。原来不更新 ⇒ 下一次边沿
            拿“两条边沿前”的旧状态去算方向, 得到“非相邻”→ dir 只能猜, 且
            上一次边沿造成的扇区序号变化会算错(位置多跳/少跳一个扇区).
@@ -378,7 +400,7 @@ void AngleObserver_OnHallEdge(Angle_Observer_t *obs, Hall_State_t *hall,
         float sector_width = (hall->prev_state >= 1 && hall->prev_state <= 6) ?
                               (2.0f * SECTOR_HALFWIDTH[hall->prev_state]) : 1.04719755f;
 
-        obs->omega = (float)dir * sector_width / (float)dt;
+        obs->omega = (float)dth * sector_width / (float)dt;
 
         /* ---- 多边沿(窗口)测速 ----
            单边沿 omega=扇区宽/dt 每个电周期只有 6 个点; 转子在静摩擦下"冲一下、
@@ -454,13 +476,13 @@ void AngleObserver_OnHallEdge(Angle_Observer_t *obs, Hall_State_t *hall,
     hall->prev_state = h;
     hall->edge_tick = now_tick;
     hall->prev_dt = dt;
-    hall->dir = dir;
+    hall->dir = dth;
     obs->theta_base = GetSectorCenter(h, obs->hall_dir_rev);
     obs->theta_halfwidth = SECTOR_HALFWIDTH[h];
     /* 刚进入(h 为当前)扇区 ⇒ 进角重置到入口边界(+1 入时在入口下边界, -1 入时
        在入口上边界). 因为相邻扇区的边界角度是相等的(扇区表按此构造), 这一步
        不会给 theta 带来跳变 ⇒ 位置读数在边界处连续。 */
-    obs->adv = -(float)dir * obs->theta_halfwidth;
+    obs->adv = -(float)dth * obs->theta_halfwidth;
 }
 
 /* ---- 取电角度(每个 PWM 周期调一次; 无新边沿时靠模型外推) ---- */
