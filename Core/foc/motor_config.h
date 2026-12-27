@@ -73,12 +73,19 @@
 
 #define CFG_M1_POLE_PAIRS         CFG_MOTOR_POLE_PAIRS
 #define CFG_M1_RS_OHM             CFG_MOTOR_RS_OHM
+#define CFG_M1_HALL_DIR_REV       CFG_HALL_DIR_REV
 #if (CFG_M2_NEW_MOTOR_TEMP != 0)
 #define CFG_M2_POLE_PAIRS         1U
 #define CFG_M2_RS_OHM             1.45f
+/* ★ 2026-12-27(实测): 新电机 I-F 拖转(正向)时霍尔报 -106eRPM ⇒ 霍尔相序与驱动
+   方向相反 ⇒ dir_rev 要 0。不改它的话闭环一接手就把矢量反着转, 转子被锁死:
+   日志里 2.3A 连续 5s 一个霍尔边沿都没有, [TM] max|tv|=325°, DRIVE SATURATED。
+   (现场也可以先按 'x' 选 M2 → 'D' → 'r' 验证, 这里就是把它固化下来。) */
+#define CFG_M2_HALL_DIR_REV       0U
 #else
 #define CFG_M2_POLE_PAIRS         CFG_MOTOR_POLE_PAIRS
 #define CFG_M2_RS_OHM             CFG_MOTOR_RS_OHM
+#define CFG_M2_HALL_DIR_REV       CFG_HALL_DIR_REV
 #endif
 
 /* ---- 霍尔扇区表来源 -------------------------------------------------------

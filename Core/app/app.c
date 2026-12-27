@@ -33,7 +33,7 @@
 
 /* 固件版本标签: 开机打一次, 并跟着 [ADCR] 每秒打一次 —— 只截日志中段也能确认
    跑的是哪一版(反复吃过"烧的不是当前源码"的亏)。 */
-#define FW_BUILD_TAG  "2026-12-27p G474 dual 10k M2new"
+#define FW_BUILD_TAG  "2026-12-27q G474 dual 10k M2dir"
 
 /* 零电流标定采样点数 */
 #define APP_CAL_SAMPLES   128U
@@ -129,7 +129,7 @@ static void App_ConfigDefaults(uint8_t mot, FOC_Config_t *config)
     config->vbus_divider  = CFG_VBUS_DIVIDER;
     config->pole_pairs    = (mot == 0U) ? CFG_M1_POLE_PAIRS : CFG_M2_POLE_PAIRS;
     config->rs_ohm        = (mot == 0U) ? CFG_M1_RS_OHM     : CFG_M2_RS_OHM;
-    config->hall_dir_rev  = CFG_HALL_DIR_REV;
+    config->hall_dir_rev  = (mot == 0U) ? CFG_M1_HALL_DIR_REV : CFG_M2_HALL_DIR_REV;
     config->hall_offset_deg = 0.0f;
     config->overcurrent_amp = CFG_OVER_CURRENT_A;
     config->align_current   = CFG_ALIGN_CURRENT_A;

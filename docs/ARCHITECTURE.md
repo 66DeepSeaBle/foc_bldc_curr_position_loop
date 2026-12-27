@@ -439,7 +439,7 @@ extern const Sensor_Driver_t g_sensor;   /* 由 CFG_SENSOR_TYPE 编译期二选�
 |---|---|---|
 | 极对数 | `CFG_MOTOR_POLE_PAIRS` | 改它 ⇒ 三个换算常数自动跟着变：`CFG_MECH_DEG_S_PER_ERPM` / `CFG_ERPM_PER_MECH_DEG_S`（=6/pp）、`CFG_SECTOR_DEG_MECH`（=60/pp 机械度/扇区） |
 | 相电阻 | `CFG_MOTOR_RS_OHM` | 改它 ⇒ 电流环 PI 自动推导（`CFG_CURR_LOOP_KP = 0.46·R/Vbus`，`KI = KP·30`） |
-| 霍尔相序 | `CFG_HALL_DIR_REV` | 方向反了也可以运行期按 `D` 键切换 |
+| 霍尔相序 | `CFG_HALL_DIR_REV`（每台：`CFG_M1_HALL_DIR_REV` / `CFG_M2_HALL_DIR_REV`） | 方向反了也可以运行期按 `D` 键切换（选中的那台）；判据：`[STARTUP] Synced erpm` 为负 = 相序与驱动反向 |
 | 霍尔扇区表 | `CFG_HALL_TABLE_MEASURED` | `1`=用 `angle_observer.c` 里的实测表（当前电机）；`0`=用理想 60° 均分表（换电机/换霍尔板先这样起步） |
 | 采样链路 | `CFG_SHUNT_R_OHM` / `CFG_OPAMP_GAIN` / `CFG_CURRENT_SIGN` / `CFG_VBUS_DIVIDER` | 换的是同一块板就不用动 |
 | 保护/启动 | `CFG_OVER_CURRENT_A` / `CFG_ALIGN_CURRENT_A` / `CFG_STARTUP_CURRENT_A` / `CFG_STARTUP_HZ` | 按新电机额定电流复核 |
