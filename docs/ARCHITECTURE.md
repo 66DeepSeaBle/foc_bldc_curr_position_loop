@@ -316,6 +316,9 @@ LAW 段（10 kHz）—— 全部在 foc_control.c 的 POS_TM_* 宏区
        （2026-12-27y: `POS_TM_APPROACH_STATIC_FF`(默认 1) ⇒ creep 段 t>ta+tc+td 时
          Stribeck 的 vmag 置 0，前馈直接给静摩擦（= 反破黏电流），
          解决 v_plan=28°/s 时 fric 只剩 0.71A(M1)/0.41A(M2) < 破黏 造成的"停-走"。
+         ★ 2026-12-28: creep 段的前馈上限改成 per-motor `CFG_Mx_TM_APP_FF_A`
+         （M1 1.05A / M2 0.85A）。直接用 STATIC 时 M1 的 1.45A > 逼近段限流
+         1.30A ⇒ 全程顶在限流上、破黏时多带 0.42A，落点从 0.01° 变成 +3.53° 过冲。
          置 0 即回退到按 Stribeck(v_plan) 衰减的旧行为）
     ③ 微调阻尼  tr = P_TRIM(0.030 A/°) × verr + DAMP × (v_eff − vobs)
     ④ 破黏/收尾  hw=1（起步）、hw=2（掉队）

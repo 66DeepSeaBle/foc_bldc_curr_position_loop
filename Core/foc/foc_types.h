@@ -250,6 +250,8 @@ typedef struct {
     float tm_fric_slide_a;       /* 滑动摩擦等效电流 (A) */
     float tm_ff_lag_deg;         /* 逼近段前馈 lag 门限 (机械°) */
     float tm_vapp_deg_s;         /* 逼近段起始速度 (机械°/s) */
+    float tm_app_ff_a;           /* ★ 逼近段(creep)静摩擦前馈值 (A) —— per-motor,
+                                    见 motor_config.h 的 CFG_Mx_TM_APP_FF_A */
     float arrive_tol_deg;        /* ★ 到位容差(机械°) —— 按每台电机的扇区宽给(见 motor_config.h) */
     uint8_t hall_dir_rev;        /* 霍尔相序方向 */
     float hall_offset_deg;       /* 霍尔零点偏移 (deg) */

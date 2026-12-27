@@ -81,6 +81,21 @@
 #define CFG_M1_TM_FRIC_SLIDE_A    0.35f      /* 滑动摩擦等效电流 */
 #define CFG_M1_TM_FF_LAG_DEG      2.0f       /* 逼近段前馈 lag 门限(机械°) */
 #define CFG_M1_TM_VAPP_DEG_S      28.0f      /* 逼近段起始速度(机械°/s) */
+/* ★★ 2026-12-28 (方案B 精调) 逼近段(creep)静摩擦前馈值(A)
+   = 逼近段 feed-forward 的**上限**(min(FRIC_STATIC, 本值)), 只作用于 hw==0 的
+     creep 段(见 foc_control.c 的 POS_TM_APPROACH_STATIC_FF)。
+   为什么不能直接用 FRIC_STATIC(27y 实测): M1 的 1.45A > 逼近段限流
+     s_appr_iq_max(1.30A) ⇒ 整个 creep 段一直顶在限流上(日志
+     `[TM] approach cap: dem=1307mA -> 1300mA (verr=8439mdeg)`), 一破黏就带
+     1.30A 滑过目标 ⇒ 落点从 0.01° 变成 **+3.53° 过冲**(brake 700mA @ -2.99°)。
+   取值规则: 要**略低于**本机的破黏电流(否则还是"顶限流→窜一格"), 又要尽量高
+     (trim 0.030A/° 只需补剩下那点差 ⇒ verr 攒不到 20° 就破黏)。
+     · M1(42BLH90, 破黏实测 1.15~1.45A) ⇒ 1.05A (还差 ~0.10~0.40A 由 trim 补,
+       verr≈3~13° 就够 ⇒ 不再"停 300ms 才跳一格")
+     · M2(新电机, 破黏 ~0.73~0.80A, 逼近段限流对它不生效) ⇒ 0.85A = 原值
+       (27y 实测 tv 全程 ±0.6°, 落点 -0.68°)
+   回退: 把本值改成和 CFG_Mx_TM_FRIC_STATIC_A 相同 = 27y 的"直接给静摩擦"。 */
+#define CFG_M1_TM_APP_FF_A        1.05f
 /* 到位容差(机械°)。原来是 foc_control.c 里写死的 8.0°(= 15.47° 齿槽的一半);
    20 对极的 M2 只有 3°/扇区, 8° 相当于 2.7 个扇区 ⇒ 差 6° 就判"到位"静音
    (实测落点 29994.06 / 目标 30000)。M2 取 2°(≈ 2/3 扇区)。
@@ -111,6 +126,7 @@
 #define CFG_M2_TM_FRIC_SLIDE_A    0.20f
 #define CFG_M2_TM_FF_LAG_DEG      0.4f
 #define CFG_M2_TM_VAPP_DEG_S      28.0f
+#define CFG_M2_TM_APP_FF_A        0.85f     /* = FRIC_STATIC(新电机破黏 ~0.73~0.80A) */
 #define CFG_M2_ARRIVE_TOL_DEG     2.0f      /* 20 对极: 1 扇区 3°, 取 2°(约 2/3 扇区) */
 #else
 #define CFG_M2_POLE_PAIRS         CFG_MOTOR_POLE_PAIRS
@@ -121,6 +137,7 @@
 #define CFG_M2_TM_FRIC_SLIDE_A    CFG_M1_TM_FRIC_SLIDE_A
 #define CFG_M2_TM_FF_LAG_DEG      CFG_M1_TM_FF_LAG_DEG
 #define CFG_M2_TM_VAPP_DEG_S      CFG_M1_TM_VAPP_DEG_S
+#define CFG_M2_TM_APP_FF_A        CFG_M1_TM_APP_FF_A
 #define CFG_M2_ARRIVE_TOL_DEG     CFG_M1_ARRIVE_TOL_DEG
 #endif
 

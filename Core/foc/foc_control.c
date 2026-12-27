@@ -1516,6 +1516,10 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
 #define POS_TM_DAMP_A_PER_DEG_S 0.0020f   /* 阻尼增益(A/(°/s)) */
 /* ★ 2026-12-06 逼近段的两个收紧量(见 FOC_DoPositionLoop 里"别把转子推过齿槽") */
 #define POS_TM_FF_LAG_DEG       (foc->config.tm_ff_lag_deg)   /* 落后参考超过它才算"需要推"; 追平后前馈线性归零 */
+/* ★ 2026-12-28 逼近段(creep)静摩擦前馈值 —— per-motor(见 motor_config.h 的 CFG_Mx_TM_APP_FF_A):
+     M1 1.05A(破黏 1.15~1.45, 逼近段限流 1.30); M2 0.85A(= FRIC_STATIC)。
+     只作用在 hw==0 的 creep 段: fric = min(Stribeck(vmag_fric), 本值)。 */
+#define POS_TM_APP_FF_A         (foc->config.tm_app_ff_a)
 /* ★★ 2026-12-27y 方案 B 开关 —— 逼近段(creep)的摩擦前馈直接给**静摩擦**:
      1 = 逼近段(t > ta+tc+td)时把 Stribeck 的 vmag_fric 置 0 ⇒ fric = FRIC_STATIC
      0 = 原行为(按 Stribeck(v_plan) 衰减)
@@ -3033,15 +3037,22 @@ static void FOC_PosTrajLaw(FOC_Control_t *foc, float err, float pos_now_deg,
                         }
                         vmag = fabsf(v_ff);
                         /* hw ≠ 0 ⇒ expf(0)=1 ⇒ fric = POS_TM_FRIC_STATIC_A (1.45A)
-                           ★ 2026-12-27y 方案B: 逼近段也一样(见 POS_TM_APPROACH_STATIC_FF) */
-                        float vmag_fric = ((hw != 0U) ||
-                                           ((POS_TM_APPROACH_STATIC_FF != 0) &&
-                                            (t > (ta + tc + td)))) ? 0.0f : vmag;
+                           ★ 2026-12-27y 方案B: 逼近段也一样(见 POS_TM_APPROACH_STATIC_FF)
+                           ★ 2026-12-28: 逼近段的前馈再夹到本台电机的 POS_TM_APP_FF_A
+                             (M1 1.05A / M2 0.85A) —— 直接用 STATIC(M1 1.45A) 会一直
+                             顶在逼近段限流 1.30A 上, 破黏时多带 0.42A ⇒ +3.53° 过冲。 */
+                        uint8_t app_static = ((POS_TM_APPROACH_STATIC_FF != 0) &&
+                                              (hw == 0U) &&
+                                              (t > (ta + tc + td))) ? 1U : 0U;
+                        float vmag_fric = ((hw != 0U) || (app_static != 0U)) ? 0.0f : vmag;
                         /* ① 摩擦前馈: 速度相关(Stribeck) + 符号软过渡 */
                         if (vmag > 0.01f) {
                             float fric = POS_TM_FRIC_SLIDE_A
                                        + (POS_TM_FRIC_STATIC_A - POS_TM_FRIC_SLIDE_A)
                                          * TM_ExpNeg(vmag_fric);
+                            if ((app_static != 0U) && (fric > POS_TM_APP_FF_A)) {
+                                fric = POS_TM_APP_FF_A;
+                            }
                             float s = v_ff / POS_TM_FF_SIGN_DEG_S;
                             if (s >  1.0f) s =  1.0f;
                             if (s < -1.0f) s = -1.0f;
