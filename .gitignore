@@ -15,6 +15,8 @@ MDK-ARM/DebugConfig/
 *.bin
 *.dep
 *.i
+*.__i
+*._ia
 *.sct
 *.build_log.htm
 
