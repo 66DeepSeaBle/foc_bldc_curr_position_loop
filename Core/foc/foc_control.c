@@ -1389,6 +1389,14 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
    本值只影响**定时轨迹**(数字键 / z / t<deg>)，不影响普通位置律。
    ------------------------------------------------------------------ */
 #define POS_TM_ACC_TIME_MAX_S   0.5f
+/* ★ 2026-12-27v: 逼近段(creep)时长上限(秒)。
+   原来 tapp = 2/9·T 无上限 ⇒ `t36000`(T=81s) 的逼近段 **18 s / 250°**: 参考以
+   28→0°/s 慢爬 250°, 而 Stribeck 前馈在 28°/s 只有 0.41A(M2)/0.71A(M1) < 破黏
+   (0.7~0.8A / 1.15~1.45A) ⇒ 转子"停-走"蠕动, 实测 M2 走 234° 花了 14.5 s、
+   M1 最后 25° 花 2.8 s(2026-12-27u 日志)。砍到 2 s 后逼近段只剩 ~28°(=vapp×2/2),
+   蠕动只在最后几格。⚠ 与 ACC_TIME_MAX 不同: 这里被砍的时间**补回匀速段**
+   (否则总行程对不上)。短行程不受影响: t360 → tapp=0.18s, t3600 → 1.8s 都 < 2s。 */
+#define POS_TM_APP_TIME_MAX_S   2.0f
 /* ★★ 2026-10-11am 轨迹改为“**物理模型前馈 + 小权限位置微调**”，完全不用测速
    ----------------------------------------------------------------------
    实测(10-11al 日志): 把轨迹的速度环增益提到 0.03 之后, **过程大幅抖动** ——
@@ -2239,6 +2247,9 @@ static float TM_Profile4(float t, float ta, float tc, float td, float tapp,
    原比例: 2/9 · 3/9 · 2/9 · 2/9。
    ★ 2026-11-22: 加减速段超过 POS_TM_ACC_TIME_MAX_S 时夹住；
      **匀速段 tc 保持 3/9·T 不变（不补回）** ⇒ 实际总时长变短。
+   ★ 2026-12-27v: 逼近段超过 POS_TM_APP_TIME_MAX_S 时夹到它, **被砍掉的时间补回
+     匀速段**(与上面加减速不同: 这里必须补, 否则总行程会少) ⇒ 总时长不变,
+     只有"末段慢爬"变短。短行程(tapp<2s)不受影响。
    返回: 有效总时长 Teff = ta+tc+td+tapp (≤ 入参 T)。
          ★ 调用方必须拿它去算 s_tm_Ttick，否则段号/结束判据会不同步。 */
 static float TM_SegTimes(float T, float *ta, float *tc, float *td, float *tapp)
@@ -2247,6 +2258,13 @@ static float TM_SegTimes(float T, float *ta, float *tc, float *td, float *tapp)
     float d = T * POS_TM_TD_FRAC;
     float c = T * POS_TM_TC_FRAC;                                             /* 匀速段不变量 */
     float p = T * (1.0f - POS_TM_TA_FRAC - POS_TM_TC_FRAC - POS_TM_TD_FRAC);
+
+    if (POS_TM_APP_TIME_MAX_S > 0.0f) {
+        if (p > POS_TM_APP_TIME_MAX_S) {
+            c += (p - POS_TM_APP_TIME_MAX_S);   /* 砍下来的时间补回匀速段 */
+            p  = POS_TM_APP_TIME_MAX_S;
+        }
+    }
 
     /* ⚠ 这里**不能**用 #if: 预处理表达式里不能出现浮点常量。
        用普通 if 即可 —— 全是编译期常量, -O3 会直接折叠掉。 */
@@ -4785,6 +4803,7 @@ void FOC_Control_SetTimedTarget(FOC_Control_t *foc, float target_deg, float dur_
     float T_eff;                     /* ★ 夹位后的实际总时长(≤ T) */
     float ta, tc, td, tapp;          /* ★ 4 段时长(唯一真源见 TM_SegTimes) */
     uint8_t acc_capped;              /* 1 = 本次触发了加减速时长上限(日志用) */
+    uint8_t creep_capped;            /* 1 = 本次触发了逼近段时长上限(日志用) */
     const char *tm_tag;              /* [TM] 行尾标记 */
 
     FOC_Control_SetPosTarget(foc, target_deg);   /* 先走普通换目标(复位一切) */
@@ -4835,6 +4854,9 @@ void FOC_Control_SetTimedTarget(FOC_Control_t *foc, float target_deg, float dur_
         s_tm_tapp = tapp;
         acc_capped = ((POS_TM_ACC_TIME_MAX_S > 0.0f) &&
                       ((T * POS_TM_TA_FRAC) > (POS_TM_ACC_TIME_MAX_S + 1.0e-4f))) ? 1U : 0U;
+        creep_capped = ((POS_TM_APP_TIME_MAX_S > 0.0f) &&
+                        ((T * (1.0f - POS_TM_TA_FRAC - POS_TM_TC_FRAC - POS_TM_TD_FRAC))
+                         > (POS_TM_APP_TIME_MAX_S + 1.0e-4f))) ? 1U : 0U;
         den = ta * 0.5f + tc + td * 0.5f;
         /* ★ cal19 同理: 逼近段改为 vapp 线性减到 0, 其平均速度是 vapp/2 ⇒
            总行程里的 vapp 系数从 (td/2 + tapp) 变成 (td/2 + tapp/2)。
@@ -4876,6 +4898,8 @@ void FOC_Control_SetTimedTarget(FOC_Control_t *foc, float target_deg, float dur_
         tm_tag = (s_tm_vc > POS_TM_VMAX_MECH_DEG_S)
                      ? "  <== accel/decel capped; v_cruise OVER speed band"
                      : "  <== accel/decel capped";
+    } else if (creep_capped != 0U) {
+        tm_tag = "  <== creep capped (time moved to cruise)";
     }
     LOGD("[TM] %.1f -> %.1fdeg (D=%.1f) in %.2fs | accel %.2fs + cruise %.2fs + decel %.2fs + creep %.2fs%s | v_cruise=%.1f -> v_app=%.1f deg/s\r\n",
          pos0, foc->pos_target_deg_cmd, D, T_eff,

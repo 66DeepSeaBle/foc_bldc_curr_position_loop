@@ -310,6 +310,8 @@ PRE 段（每拍）
         ▼  分频门（每 POS_LAW_DIV 拍放行一次，dt_s ×= POS_LAW_DIV）
 LAW 段（10 kHz）—— 全部在 foc_control.c 的 POS_TM_* 宏区
     ① 定时轨迹 4 段：加速 2/9 + 匀速 3/9 + 减速 2/9 + 逼近 2/9
+       （2026-12-27v: 逼近段上限 `POS_TM_APP_TIME_MAX_S=2s`，多出的时间补回匀速段；
+         加减速段上限 `POS_TM_ACC_TIME_MAX_S=0.5s`，多出的时间不补 ⇒ 长行程 T_eff<T）
     ② 摩擦前馈  ff = Stribeck(FRIC_STATIC 1.45A, FRIC_SLIDE 0.35A)
     ③ 微调阻尼  tr = P_TRIM(0.030 A/°) × verr + DAMP × (v_eff − vobs)
     ④ 破黏/收尾  hw=1（起步）、hw=2（掉队）
