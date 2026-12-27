@@ -393,7 +393,7 @@ extern const Sensor_Driver_t g_sensor;   /* 由 CFG_SENSOR_TYPE 编译期二选�
 | 节 | 内容 |
 |---|---|
 | 1 | 电机数量 |
-| 2 | 电机本体标定（极对数、相电阻、霍尔方向、霍尔扇区表来源）+ 由极对数推导的换算常数 |
+| 2 | 电机本体标定（极对数、相电阻、霍尔方向、霍尔扇区表来源）+ 由极对数推导的换算常数（可**每台电机一份**：`CFG_M1_*` / `CFG_M2_*`，临时开关 `CFG_M2_NEW_MOTOR_TEMP`） |
 | 3 | 相电流采样链路（shunt、PGA 增益、极性、分压比） |
 | 4 | 保护 / 启动 / 电流环增益（`CFG_CURR_LOOP_KP/KI` 由相电阻推导） |
 | 5 | 自检快捷键用的测试参数 |
@@ -445,6 +445,13 @@ extern const Sensor_Driver_t g_sensor;   /* 由 CFG_SENSOR_TYPE 编译期二选�
 | 保护/启动 | `CFG_OVER_CURRENT_A` / `CFG_ALIGN_CURRENT_A` / `CFG_STARTUP_CURRENT_A` / `CFG_STARTUP_HZ` | 按新电机额定电流复核 |
 
 改完重编 → 重新做**零电流标定**与 **`ALIGN`**（霍尔零点与方向由 ALIGN 自动标定/吸收）。
+
+**两台电机型号不同**（2026-12-27 起支持）：极对数 / 相电阻是**每台一份**的
+（`CFG_M1_POLE_PAIRS` / `CFG_M1_RS_OHM` / `CFG_M2_POLE_PAIRS` / `CFG_M2_RS_OHM`，
+由 `App_ConfigDefaults(mot,…)` 装进 `FOC_Config_t.pole_pairs / rs_ohm`；下游换算
+（eRPM⇄°/s、扇区宽、电流环 kp/ki、直流自检判据）全部走 `config` 字段，不再用编译期宏）。
+「临时把 M2 换成另一台电机」用开关注释里的 `CFG_M2_NEW_MOTOR_TEMP`：置 1 测试、
+测完改回 0 重编即恢复（基线快照另有 git tag `motor42blh90-old-params`）。
 
 ⚠ **仍需实测整定、无法自动推导**的量（都在 `foc_control.c` 顶部的 `POS_*` 宏区）：
 `POS_TM_K_DEG_S2_PER_A`（1A≈多少 °/s²，观测器模型系数）、`POS_TM_FRIC_STATIC_A` /

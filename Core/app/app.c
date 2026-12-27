@@ -33,7 +33,7 @@
 
 /* 固件版本标签: 开机打一次, 并跟着 [ADCR] 每秒打一次 —— 只截日志中段也能确认
    跑的是哪一版(反复吃过"烧的不是当前源码"的亏)。 */
-#define FW_BUILD_TAG  "2026-12-27o G474 dual 10k lagfix"
+#define FW_BUILD_TAG  "2026-12-27p G474 dual 10k M2new"
 
 /* 零电流标定采样点数 */
 #define APP_CAL_SAMPLES   128U
@@ -127,7 +127,8 @@ static void App_ConfigDefaults(uint8_t mot, FOC_Config_t *config)
     config->current_scale = CFG_SHUNT_R_OHM * CFG_OPAMP_GAIN;
     config->current_sign  = CFG_CURRENT_SIGN;
     config->vbus_divider  = CFG_VBUS_DIVIDER;
-    config->pole_pairs    = CFG_MOTOR_POLE_PAIRS;
+    config->pole_pairs    = (mot == 0U) ? CFG_M1_POLE_PAIRS : CFG_M2_POLE_PAIRS;
+    config->rs_ohm        = (mot == 0U) ? CFG_M1_RS_OHM     : CFG_M2_RS_OHM;
     config->hall_dir_rev  = CFG_HALL_DIR_REV;
     config->hall_offset_deg = 0.0f;
     config->overcurrent_amp = CFG_OVER_CURRENT_A;
@@ -148,10 +149,10 @@ static void App_PrintCalib(void)
     const FOC_Config_t *c = FOC_App_GetConfig(s_cur);
 
     if (c == 0) { return; }
-    LOGD("[FW] M%u vbus_div=%.1f vref=%.2f shunt=%.4fOhm gain=%.1f pp=%d dir_rev=%d align=%.1fA startup=%.1fA\r\n",
+    LOGD("[FW] M%u vbus_div=%.1f vref=%.2f shunt=%.4fOhm gain=%.1f pp=%d rs=%.2fOhm dir_rev=%d align=%.1fA startup=%.1fA\r\n",
          (unsigned)(s_cur + 1U),
          c->vbus_divider, c->vref, c->shunt_r,
-         c->op_gain, (int)c->pole_pairs,
+         c->op_gain, (int)c->pole_pairs, c->rs_ohm,
          (int)c->hall_dir_rev,
          c->align_current, c->startup_current);
 }
@@ -988,6 +989,11 @@ void App_OnWaveTick(void)
         float iu = s.iu;
         float iv = s.iv;
         float iw = s.iw;
+        /* eRPM → 机械°/s 的换算按**本台电机**的极对数(两台可不同型号) */
+        const FOC_Config_t *cfgv = FOC_App_GetConfig(mot);
+        float deg_s_per_erpm = (cfgv != 0)
+                             ? CFG_MECH_DEG_S_PER_ERPM_PP(cfgv->pole_pairs)
+                             : CFG_MECH_DEG_S_PER_ERPM;
 
         /* U 相一阶低通(只用来看 ch1 与 ch2 的差, 不参与任何控制) */
         if (s_vfirst != 0U) {
@@ -1006,12 +1012,12 @@ void App_OnWaveTick(void)
         VOFA_Send5(iu,                                   /* ch1 原始  */
                    s_viu,                                /* ch2 滤波  */
                    s.iq_ref_applied,                     /* ch3 指令 */
-                   s.pos_erpm * CFG_MECH_DEG_S_PER_ERPM, /* ch4 vsp   */
+                   s.pos_erpm * deg_s_per_erpm,          /* ch4 vsp   */
                    s.mech_deg);                          /* ch5 Pos   */
 #else
         (void)s_viu;
         VOFA_Send5(iu, iv, iw,
-                   s.pos_erpm * CFG_MECH_DEG_S_PER_ERPM,
+                   s.pos_erpm * deg_s_per_erpm,
                    s.mech_deg);
 #endif
     }

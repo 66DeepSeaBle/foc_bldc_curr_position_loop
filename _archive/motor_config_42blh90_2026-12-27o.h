@@ -1,0 +1,117 @@
+/**
+  ******************************************************************************
+  * @file    motor_config.h
+  * @brief   【电机 + 控制参数】—— 换电机 / 换采样链路 / 调控制量只改这里。
+  ******************************************************************************
+  *
+  *  ★ 2026-12-06 从 board_config.h 拆出来的两个文件:
+  *
+  *      motor_config.h   电机本体与控制参数   ← **本文件**, 不含任何 HAL/CMSIS
+  *      board_config.h   芯片与板级硬件(PIN/外设句柄/DMA/定时器/串口)
+  *
+  *    拆分的目的(见架构评审 P2):
+  *      · 换芯片只需动 board_config.h + Core/bsp/ 下的文件(本文件一个字不用改);
+  *      · 换电机只需动本文件(引脚/外设完全不用看);
+  *      · 纯算法层(foc/pid/transform/…)可以只 include 本文件就拿全参数,
+  *        不会被拖进 stm32g4xx_hal.h —— 这正是"分层方便换芯片"的前提。
+  *
+  *    ⚠ 依赖方向: board_config.h → motor_config.h (单向)。
+  *      本文件**不许** include board_config.h / main.h / 任何 HAL 头。
+  *
+  ******************************************************************************
+  */
+#ifndef __MOTOR_CONFIG_H__
+#define __MOTOR_CONFIG_H__
+
+/* ==========================================================================
+ * 1) 电机数量
+ *    0 = 电机 A(TIM1/ADC1+2/OPAMP1..3/TIM2 霍尔)
+ *    1 = 电机 B(TIM8/ADC5+4/OPAMP4..6/TIM5 霍尔)
+ *    (具体的 TIM/ADC/OPAMP/TIM 编号属于板级信息, 见 board_config.h)
+ * ========================================================================== */
+#define CFG_MOTOR_NUM             2
+
+/* ==========================================================================
+ * 2) 电机本体标定(实测值, 换电机才需要改)
+ *    两个电机按同一型号配置; 若两台电机/采样链路不同, 在 app.c 的
+ *    App_ConfigDefaults() 里按电机索引分别覆盖即可。
+ * ========================================================================== */
+#define CFG_MOTOR_POLE_PAIRS      4         /* 4 对极(42BLH90) */
+#define CFG_MOTOR_RS_OHM          0.52f     /* 相电阻(同时用于推导电流环 kp/ki, 见第 4 节) */
+#define CFG_HALL_DIR_REV          1         /* 霍尔相序方向(实测唯一稳定组合) */
+
+/* ---- ★ 2026-12-27: 由极对数自动推导的换算常数 ----------------------------
+   换电机只改 CFG_MOTOR_POLE_PAIRS, 下面三个会跟着变, 不用再去 foc_control.c 里
+   找写死的 1.5f(=6/4 对极) / 15.467。
+
+     1 eRPM = 1 电周期/分钟 = (360/pp) 机械度/分钟 = (6/pp) 机械度/秒
+     1 个霍尔扇区 = 1/6 电周期 = (60/pp) 机械度
+
+   实测核对: pp=4 ⇒ 1.5 机械度/s per eRPM、15.0 机械度/扇区(实测平均 15.47)。 */
+#define CFG_MECH_DEG_S_PER_ERPM   (6.0f / (float)CFG_MOTOR_POLE_PAIRS)
+#define CFG_ERPM_PER_MECH_DEG_S   ((float)CFG_MOTOR_POLE_PAIRS / 6.0f)
+#define CFG_SECTOR_DEG_MECH       (60.0f / (float)CFG_MOTOR_POLE_PAIRS)
+
+/* ---- 霍尔扇区表来源 -------------------------------------------------------
+   1 = 用 angle_observer.c 里的**实测标定表**(当前这台电机/这块霍尔板实测得到,
+       扇区宽度 57.7°~64.3° 电角度, 不是理论 60° 均分);
+   0 = 用**理想 60° 均分表**(理论扇区中心 30/90/150/210/270/330)。
+       换电机/换霍尔板时先用这个起步跑通, 再用 'c' 键手动盘轴实测后再切回 1。
+   ⚠ 扇区表是**电角度**的, 与极对数无关 —— 它只跟霍尔安装相位/接线顺序有关,
+     所以换极对数不需要改它。 */
+#define CFG_HALL_TABLE_MEASURED   1
+
+/* ==========================================================================
+ * 3) 相电流采样链路(运放 + ADC 标定)
+ *    采样电阻 R_shunt = 10mΩ, 内部运放 PGA 增益 ×8 ⇒ 灵敏度 0.08 V/A。
+ * ========================================================================== */
+#define CFG_SHUNT_R_OHM           0.01f     /* 采样电阻 */
+#define CFG_OPAMP_GAIN            8.0f      /* 运放(内部 PGA)增益 */
+#define CFG_ADC_VREF              3.3f
+#define CFG_ADC_RESOLUTION        4096
+#define CFG_CURRENT_SIGN          (-1.0f)   /* 电流采样极性 */
+#define CFG_VBUS_DIVIDER          16.5f     /* 母线分压比(万用表实测 24V 标定) */
+
+/* ==========================================================================
+ * 4) 保护 / 启动 / 控制默认参数
+ * ========================================================================== */
+#define CFG_OVER_CURRENT_A        6.0f      /* 过流门限(相电流峰值) */
+#define CFG_ALIGN_CURRENT_A       2.0f
+#define CFG_STARTUP_CURRENT_A     2.5f
+#define CFG_STARTUP_HZ            6.0f
+#define CFG_IQ_RAMP_A_S           2.0f      /* q 轴电流指令斜坡 */
+
+/* ---- ★ 2026-12-27: 电流环 PI —— 由相电阻自动推导(原来是按 0.52Ω 手调的) ------
+   改动历史: 这两个增益原先写死在 foc_control.c 的 CurrentLoop_Init(..., 0.010f,
+   0.300f, ...) 里, 是按这台电机(0.52Ω)手工试出来的; 换电机时 CFG_MOTOR_RS_OHM
+   改了也没用(那时候它只是个没人引用的“文档值”)。
+
+   推导: kp 的量纲是 duty/A, 被控对象直流增益 K = Vbus/R (A/duty),
+        环路增益 = kp·K。实测 0.8 稳定、4.8 严重过冲(见 foc_control.c 的历史注释),
+        取 0.46。⇒ kp = 0.46 × R / Vbus_nominal。
+        ki 取 kp × 30 (积分零点 30 rad/s, 远低于电流环带宽, 不会振)。
+   实测核对(R=0.52, Vbus=24): kp=0.00997 ki=0.299 —— 与原来手调的 0.010/0.300 一致。 */
+#define CFG_BUS_NOMINAL_V         24.0f
+#define CFG_CURR_LOOP_GAIN        0.46f     /* kp·(Vbus/R) 的目标环路增益 */
+#define CFG_CURR_LOOP_KP          (CFG_CURR_LOOP_GAIN * CFG_MOTOR_RS_OHM / CFG_BUS_NOMINAL_V)
+#define CFG_CURR_LOOP_KI          (CFG_CURR_LOOP_KP * 30.0f)
+
+/* ⚠ 换电机时**仍需重新实测**的量(无法由参数推导, 都在 foc_control.c 顶部的 POS_* 区):
+     · POS_TM_K_DEG_S2_PER_A   "1A ≈ ? 度/s²"  (惯性/转矩常数, 观测器模型的核心系数)
+     · POS_TM_FRIC_STATIC_A / POS_TM_FRIC_SLIDE_A   破静摩擦 / 滑动摩擦等效电流
+     · 位置环的门槛(单位是机械度): arrive_tol(8°)、POS_ACCEPT_BAND_DEG、
+       POS_HOLD_IN/OUT_DEG、POS_SOFT_ZONE_DEG、POS_TM_APPROACH_GUARD_DEF_DEG …
+       这些是按“1 个齿槽 = 15.47° 机械”的倍数定的, 换极对数后扇区宽度变了
+       (pp=1 ⇒ 60°/扇区), 必须按新扇区宽重新推一遍(见 POS_SECTOR_DEG)。
+     · CFG_OVER_CURRENT_A / CFG_ALIGN_CURRENT_A / CFG_STARTUP_CURRENT_A 按新电机的额定电流复核。
+   位置/速度环的调参量属于“纯算法参数”, 统一放在 foc_control.c 顶部的 POS_* 宏里
+   (包括数字键默认时长 FOC_POS_DEFAULT_TM_S), 本文件只管“电机/采样链路”。 */
+
+/* ==========================================================================
+ * 5) 自检快捷键用的测试参数
+ * ========================================================================== */
+#define CFG_OL_TEST_HZ            15.0f     /* 开环 V/f 测试电频率 */
+#define CFG_OL_TEST_AMP_A         1.0f      /* 开环 V/f 合成电流 */
+#define CFG_OL_TEST_MS            10000U    /* 自动停止时间 */
+
+#endif /* __MOTOR_CONFIG_H__ */

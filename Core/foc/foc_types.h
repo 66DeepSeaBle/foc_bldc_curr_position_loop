@@ -242,6 +242,7 @@ typedef struct {
     float vbus_divider;          /* 母线分压比 */
     uint16_t adc_resolution;     /* ADC 满量程码值 */
     uint8_t pole_pairs;          /* 极对数 */
+    float rs_ohm;                /* ★ 相电阻 (Ω): 推电流环 kp/ki + 直流自检判据(每台可不同) */
     uint8_t hall_dir_rev;        /* 霍尔相序方向 */
     float hall_offset_deg;       /* 霍尔零点偏移 (deg) */
     float overcurrent_amp;       /* 过流门限 (A) */

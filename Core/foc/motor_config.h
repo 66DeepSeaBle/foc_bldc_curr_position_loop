@@ -48,9 +48,38 @@
      1 个霍尔扇区 = 1/6 电周期 = (60/pp) 机械度
 
    实测核对: pp=4 ⇒ 1.5 机械度/s per eRPM、15.0 机械度/扇区(实测平均 15.47)。 */
-#define CFG_MECH_DEG_S_PER_ERPM   (6.0f / (float)CFG_MOTOR_POLE_PAIRS)
-#define CFG_ERPM_PER_MECH_DEG_S   ((float)CFG_MOTOR_POLE_PAIRS / 6.0f)
-#define CFG_SECTOR_DEG_MECH       (60.0f / (float)CFG_MOTOR_POLE_PAIRS)
+/* ★ 2026-12-27p: 提成"按极对数入参"的宏 —— 两台电机可以不同型号, foc_control.c
+   里的运行期换算一律传 config->pole_pairs 进来; 下面三个不带参的版本只是
+   "基准电机"的值(别在新代码里用)。 */
+#define CFG_MECH_DEG_S_PER_ERPM_PP(pp)  (6.0f / (float)(pp))
+#define CFG_ERPM_PER_MECH_DEG_S_PP(pp)  ((float)(pp) / 6.0f)
+#define CFG_SECTOR_DEG_MECH_PP(pp)      (60.0f / (float)(pp))
+#define CFG_MECH_DEG_S_PER_ERPM   CFG_MECH_DEG_S_PER_ERPM_PP(CFG_MOTOR_POLE_PAIRS)
+#define CFG_ERPM_PER_MECH_DEG_S   CFG_ERPM_PER_MECH_DEG_S_PP(CFG_MOTOR_POLE_PAIRS)
+#define CFG_SECTOR_DEG_MECH       CFG_SECTOR_DEG_MECH_PP(CFG_MOTOR_POLE_PAIRS)
+
+/* ---- ★ 2026-12-27p: 每台电机一份的「电机本体」参数 ------------------------
+   上面 CFG_MOTOR_* 是"两台同型号"时的基准; 需要两台不同型号时在下面按电机覆盖
+   (App_ConfigDefaults() 里按 mot 装配进 FOC_Config_t, 下游全部走 config 字段)。
+
+   ⚠⚠ 临时测试开关: CFG_M2_NEW_MOTOR_TEMP
+       1 = 电机 2 用新电机(1 对极 / 1.45Ω)  —— 只为验证双电机能同时跑
+       0 = 两台都用上面的基准(42BLH90)      —— 原状态
+     测完把它改回 0 重新编译 = 完全恢复, 不用动任何别的文件。
+     注意: 新电机 1 对极 + 3 霍尔 ⇒ 1 扇区 = 60° 机械(基准是 15.47°), 停转时位置
+     读数就量化到扇区中心, POS_ACCEPT_BAND_DEG(8°) 这类门槛对它不成立 —— 这一版
+     只能验"能使能/能转/不报故障", 到位精度别当指标。 */
+#define CFG_M2_NEW_MOTOR_TEMP     1
+
+#define CFG_M1_POLE_PAIRS         CFG_MOTOR_POLE_PAIRS
+#define CFG_M1_RS_OHM             CFG_MOTOR_RS_OHM
+#if (CFG_M2_NEW_MOTOR_TEMP != 0)
+#define CFG_M2_POLE_PAIRS         1U
+#define CFG_M2_RS_OHM             1.45f
+#else
+#define CFG_M2_POLE_PAIRS         CFG_MOTOR_POLE_PAIRS
+#define CFG_M2_RS_OHM             CFG_MOTOR_RS_OHM
+#endif
 
 /* ---- 霍尔扇区表来源 -------------------------------------------------------
    1 = 用 angle_observer.c 里的**实测标定表**(当前这台电机/这块霍尔板实测得到,
@@ -93,6 +122,9 @@
    实测核对(R=0.52, Vbus=24): kp=0.00997 ki=0.299 —— 与原来手调的 0.010/0.300 一致。 */
 #define CFG_BUS_NOMINAL_V         24.0f
 #define CFG_CURR_LOOP_GAIN        0.46f     /* kp·(Vbus/R) 的目标环路增益 */
+/* ★ 2026-12-27p: 下面两个宏现在只是"基准电机"的参考值 —— 真正初始化时
+   FOC_Control_Init() 会用**本台电机**的 config->rs_ohm 现算(两台可不同):
+       kp = CFG_CURR_LOOP_GAIN * rs_ohm / CFG_BUS_NOMINAL_V;  ki = kp * 30 */
 #define CFG_CURR_LOOP_KP          (CFG_CURR_LOOP_GAIN * CFG_MOTOR_RS_OHM / CFG_BUS_NOMINAL_V)
 #define CFG_CURR_LOOP_KI          (CFG_CURR_LOOP_KP * 30.0f)
 

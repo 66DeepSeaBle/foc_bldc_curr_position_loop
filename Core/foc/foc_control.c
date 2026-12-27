@@ -566,9 +566,14 @@ void FOC_Control_Init(FOC_Control_t *foc, const FOC_Config_t *config)
        约 0.2s 补足静差; 积分零点 ki/kp=30rad/s 远低于电流环带宽, 不会振).
        ★ 2026-12-27: 这两个数不再写死, 改由 motor_config.h 按相电阻推导
        (CFG_CURR_LOOP_KP = CFG_CURR_LOOP_GAIN*R/Vbus, CFG_CURR_LOOP_KI = kp*30);
-       R=0.52/24V 时算出 0.00997 / 0.299, 与原来手调的 0.010 / 0.300 一致。 */
-    CurrentLoop_Init(&foc->current_loop, CFG_CURR_LOOP_KP, CFG_CURR_LOOP_KI,
-                     0.45f, 0.0f, 0.0f);
+       R=0.52/24V 时算出 0.00997 / 0.299, 与原来手调的 0.010 / 0.300 一致。
+       ★ 2026-12-27p: 改成按**本台电机**的 config->rs_ohm 现算 —— 两台电机可以
+       不同型号(R=0.52 → kp 0.00997 / ki 0.299; R=1.45 → 0.0278 / 0.834)。 */
+    {
+        float ckp = CFG_CURR_LOOP_GAIN * foc->config.rs_ohm / CFG_BUS_NOMINAL_V;
+        float cki = ckp * 30.0f;
+        CurrentLoop_Init(&foc->current_loop, ckp, cki, 0.45f, 0.0f, 0.0f);
+    }
 
     /* 速度环参数
        ki 原来 0.20 太大: 霍尔边沿任何时候都可能给出几百~上千 eRPM 的瞬时值,
@@ -1167,7 +1172,9 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
    实测值比理论(4 对极 ⇒ 15.0°)宽 3%, 保留它以免改动现有标定。
    换电机时: 没有实测数据就设 1.0, 让 POS_SECTOR_DEG 直接等于理论扇区宽。 */
 #define POS_SECTOR_MEAS_MULT 1.0312f
-#define POS_SECTOR_DEG       (CFG_SECTOR_DEG_MECH * POS_SECTOR_MEAS_MULT)  /* 1 个霍尔扇区的机械宽度 */
+#define POS_SECTOR_DEG       (CFG_SECTOR_DEG_MECH * POS_SECTOR_MEAS_MULT)  /* 基准电机的扇区宽 */
+/* ★ 2026-12-27p: 运行期按本台电机极对数取(两台可不同型号, 见 motor_config.h) */
+#define POS_SECTOR_DEG_M(pp) (CFG_SECTOR_DEG_MECH_PP(pp) * POS_SECTOR_MEAS_MULT)
 #define POS_WIN_N0_MAX_DEG   8.0f     /* 10ms 窗口内 0 条边沿时的最大可信位移 */
 /* ★★ 2026-10-11t 动/静判定改用"扇区序号净变化"(替代 10-11r 的 50ms 位置差+连续3窗)
    --------------------------------------------------------------------
@@ -2494,10 +2501,12 @@ static uint8_t FOC_PosInput_Update(FOC_Control_t *foc, float dt_s,
         uint32_t dtk = foc->tick - s_pos_vdiff_tick;
         if (dtk >= (10U * FOC_TICKS_PER_MS)) {               /* 10ms 窗口 */
             float dth   = pos_now_deg - s_pos_vdiff_deg;
-            float v_pos = dth / (float)dtk * (float)FOC_CTRL_HZ * CFG_ERPM_PER_MECH_DEG_S;   /* deg/s → eRPM */
+            float v_pos = dth / (float)dtk * (float)FOC_CTRL_HZ
+                          * CFG_ERPM_PER_MECH_DEG_S_PP(foc->config.pole_pairs);   /* deg/s → eRPM */
             float maxj  = (s_pos_win10_edges == 0U)
                               ? POS_WIN_N0_MAX_DEG
-                              : (((float)s_pos_win10_edges + 0.7f) * POS_SECTOR_DEG);
+                              : (((float)s_pos_win10_edges + 0.7f)
+                                 * POS_SECTOR_DEG_M(foc->config.pole_pairs));
             uint8_t gated = (fabsf(dth) > maxj) ? 1U : 0U;
             s_pos_vdiff_deg   = pos_now_deg;
             s_pos_vdiff_tick  = foc->tick;
@@ -2558,9 +2567,9 @@ static uint8_t FOC_PosInput_Update(FOC_Control_t *foc, float dt_s,
                 s_pos_fly_cnt--;
             }
             s_pos_flying = (s_pos_fly_cnt >= 2U) ? 1U : 0U;
-            s_pos_v_sect = (float)dsect * POS_SECTOR_DEG
+            s_pos_v_sect = (float)dsect * POS_SECTOR_DEG_M(foc->config.pole_pairs)
                            / ((float)dtk / (float)FOC_CTRL_HZ)
-                           * CFG_ERPM_PER_MECH_DEG_S;   /* 诊断(eRPM) */
+                           * CFG_ERPM_PER_MECH_DEG_S_PP(foc->config.pole_pairs);   /* 诊断(eRPM) */
         }
     }
 
@@ -3186,7 +3195,7 @@ static void FOC_PosTrajLaw(FOC_Control_t *foc, float err, float pos_now_deg,
                             if (s_tm_vobs < -POS_TM_OBS_VMAX_DEG_S) s_tm_vobs = -POS_TM_OBS_VMAX_DEG_S;
                         }
                     }
-                    *v_tgt = v_eff * CFG_ERPM_PER_MECH_DEG_S;    /* 仅供积分开闸/日志参考(不用作电流) */
+                    *v_tgt = v_eff * CFG_ERPM_PER_MECH_DEG_S_PP(foc->config.pole_pairs);   /* 仅供积分开闸/日志参考(不用作电流) */
                     /* ★★ 2026-10-11ap: 轨迹期间位置积分与爬行状态一律清零 ——
                        轨迹律是唯一权威, 不许"破齿槽助手"再叠上来。 */
                     s_pos_integ   = 0.0f;
@@ -4212,15 +4221,16 @@ static void FOC_DoOpenLoop(FOC_Control_t *foc, float dt_s)
                  1.7320508f * v_volts);
             LOGD("[OL] DC test: |I|avg=%.2fA (iu=%.2f iv=%.2f iw=%.2f) => R_eq=%.2fohm  [real R=%.2fohm]\r\n",
                  foc->ol_dc_amp, iu_avg, iv_avg, iw_avg, foc->ol_dc_r,
-                 (double)CFG_MOTOR_RS_OHM);
-            /* 判据按相电阻的相对倍数给(原来写死 1.5 / 0.25 是 0.52Ω 的 2.88× / 0.48×) */
-            if (foc->ol_dc_r > (CFG_MOTOR_RS_OHM * 2.88f)) {
+                 (double)foc->config.rs_ohm);
+            /* 判据按相电阻的相对倍数给(原来写死 1.5 / 0.25 是 0.52Ω 的 2.88× / 0.48×)
+               ★ 2026-12-27p: 用本台电机的 rs_ohm(两台可不同型号) */
+            if (foc->ol_dc_r > (foc->config.rs_ohm * 2.88f)) {
                 LOGW("[OL] => R_eq >> %.2fohm: the commanded voltage is NOT reaching the motor\r\n",
-                     (double)CFG_MOTOR_RS_OHM);
+                     (double)foc->config.rs_ohm);
                 LOGW("[OL] => check HIGH-SIDE gate drive / bootstrap (scope HO vs phase) - not a current-sense issue\r\n");
-            } else if (foc->ol_dc_r < (CFG_MOTOR_RS_OHM * 0.48f)) {
+            } else if (foc->ol_dc_r < (foc->config.rs_ohm * 0.48f)) {
                 LOGW("[OL] => R_eq << %.2fohm: current reading is too SMALL (sensing gain/shunt wrong)\r\n",
-                     (double)CFG_MOTOR_RS_OHM);
+                     (double)foc->config.rs_ohm);
             }
             foc->ol_phase      = 3U;
             foc->ol_phase_tick = 0U;
