@@ -1516,6 +1516,19 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
 #define POS_TM_DAMP_A_PER_DEG_S 0.0020f   /* 阻尼增益(A/(°/s)) */
 /* ★ 2026-12-06 逼近段的两个收紧量(见 FOC_DoPositionLoop 里"别把转子推过齿槽") */
 #define POS_TM_FF_LAG_DEG       (foc->config.tm_ff_lag_deg)   /* 落后参考超过它才算"需要推"; 追平后前馈线性归零 */
+/* ★★ 2026-12-27y 方案 B 开关 —— 逼近段(creep)的摩擦前馈直接给**静摩擦**:
+     1 = 逼近段(t > ta+tc+td)时把 Stribeck 的 vmag_fric 置 0 ⇒ fric = FRIC_STATIC
+     0 = 原行为(按 Stribeck(v_plan) 衰减)
+   动的理由(实测 2026-12-27t 日志): creep 段规划速度 v_app=28°/s 时
+       fric = SLIDE + (STATIC-SLIDE)·exp(-28/25) = 0.71A(M1) / 0.41A(M2)
+     都低于各自的破黏电流(1.15~1.45A / 0.7~0.8A) ⇒ 前馈自己推不动, 只能等
+     trim(0.03A/°)把 verr 攒到 ~10° 才凑够 → 走一格(3°/15.47°)又停 = "停-走"蠕动
+     (M2 234° 花 14.5s, M1 最后 25° 花 2.8s)。
+   现在前馈一上来就是破黏电流 ⇒ 期望: 逼近段连续微动, 不再停-走, 读数残差也跟着收小。
+   ⚠ 副作用/回退: 这一条对两台电机都生效(M1 的到位手感会变, 需要两台都复测)。
+     手感变差就把本宏改回 0 重编(或 git revert), 其它改动不受影响。
+   ⚠ 驱动侧仍受 ⑥ 逼近段限流(s_appr_iq_max, 默认 1.30A)和 ⑦ 过目标刹车约束。 */
+#define POS_TM_APPROACH_STATIC_FF   1
 /* 逼近段阻尼放大倍数(给刹车权限)。
    ★★ 2026-12-06: 2.5 → 3.0(见下面"为什么不是 4.0")。
    实测(fw 2026-12-06g): 进逼近段时转子还有 53~145eRPM(35~97°/s), 而 2.5× 只给
@@ -3019,8 +3032,11 @@ static void FOC_PosTrajLaw(FOC_Control_t *foc, float err, float pos_now_deg,
                             v_ff = (verr >= 0.0f) ? 50.0f : -50.0f;
                         }
                         vmag = fabsf(v_ff);
-                        /* hw ≠ 0 ⇒ expf(0)=1 ⇒ fric = POS_TM_FRIC_STATIC_A (1.45A) */
-                        float vmag_fric = (hw != 0U) ? 0.0f : vmag;
+                        /* hw ≠ 0 ⇒ expf(0)=1 ⇒ fric = POS_TM_FRIC_STATIC_A (1.45A)
+                           ★ 2026-12-27y 方案B: 逼近段也一样(见 POS_TM_APPROACH_STATIC_FF) */
+                        float vmag_fric = ((hw != 0U) ||
+                                           ((POS_TM_APPROACH_STATIC_FF != 0) &&
+                                            (t > (ta + tc + td)))) ? 0.0f : vmag;
                         /* ① 摩擦前馈: 速度相关(Stribeck) + 符号软过渡 */
                         if (vmag > 0.01f) {
                             float fric = POS_TM_FRIC_SLIDE_A
