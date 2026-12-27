@@ -74,6 +74,13 @@
 #define CFG_M1_POLE_PAIRS         CFG_MOTOR_POLE_PAIRS
 #define CFG_M1_RS_OHM             CFG_MOTOR_RS_OHM
 #define CFG_M1_HALL_DIR_REV       CFG_HALL_DIR_REV
+/* 轨迹前馈/逼近段的"电机本体"参数 —— 基准机(42BLH90)的实测值, 与 foc_control.c
+   里原来写死的那组逐位相同(改 per-motor 之前它们在 foc_control.c 顶部)。 */
+#define CFG_M1_TM_K_DEG_S2_PER_A  10000.0f   /* 1A ≈ 10000 °/s² 机械 */
+#define CFG_M1_TM_FRIC_STATIC_A   1.45f      /* 破黏(静摩擦)等效电流 */
+#define CFG_M1_TM_FRIC_SLIDE_A    0.35f      /* 滑动摩擦等效电流 */
+#define CFG_M1_TM_FF_LAG_DEG      2.0f       /* 逼近段前馈 lag 门限(机械°) */
+#define CFG_M1_TM_VAPP_DEG_S      28.0f      /* 逼近段起始速度(机械°/s) */
 #if (CFG_M2_NEW_MOTOR_TEMP != 0)
 /* ★ 2026-12-27 实测(不是 1 对极!): 当前 pp=1 时发 t3600(=10 个电周期)轴只转
    ~180° ⇒ 10/0.5 = 20 对极; 交叉验证: 'c' 手动盘轴一圈数到 114 个霍尔边沿
@@ -85,10 +92,28 @@
    日志里 2.3A 连续 5s 一个霍尔边沿都没有, [TM] max|tv|=325°, DRIVE SATURATED。
    (现场也可以先按 'x' 选 M2 → 'D' → 'r' 验证, 这里就是把它固化下来。) */
 #define CFG_M2_HALL_DIR_REV       0U
+/* ★ 2026-12-27u: 轨迹前馈/逼近段的"电机本体"参数(每台一份, 见 foc_types.h 的
+   tm_* 字段)。基准机 42BLH90 的值就是下面 M1 那组(与改前逐位相同);
+   M2 这组是按 20 对极小电机的日志初标(还要上机微调):
+     · 破黏: 实测 ff 爬到 ~0.73A 才动 ⇒ 静摩擦取 0.85, 滑动取 0.20;
+     · K(1A ≈ ?°/s² 机械): 由 t360 的减速段反推 指令 a_ff=-5800°/s² 实测 -2270°/s²
+       ⇒ ≈ 4000, 取 5000 起步;
+     · FF_LAG_DEG: 旧 2.0° 是按 15.47° 齿槽定的, 这台 1 扇区只有 3° ⇒ 取 0.4°;
+     · VAPP: 先与基准相同(28°/s), 这是"目标附近慢速"的直接旋钮。 */
+#define CFG_M2_TM_K_DEG_S2_PER_A  5000.0f
+#define CFG_M2_TM_FRIC_STATIC_A   0.85f
+#define CFG_M2_TM_FRIC_SLIDE_A    0.20f
+#define CFG_M2_TM_FF_LAG_DEG      0.4f
+#define CFG_M2_TM_VAPP_DEG_S      28.0f
 #else
 #define CFG_M2_POLE_PAIRS         CFG_MOTOR_POLE_PAIRS
 #define CFG_M2_RS_OHM             CFG_MOTOR_RS_OHM
 #define CFG_M2_HALL_DIR_REV       CFG_HALL_DIR_REV
+#define CFG_M2_TM_K_DEG_S2_PER_A  CFG_M1_TM_K_DEG_S2_PER_A
+#define CFG_M2_TM_FRIC_STATIC_A   CFG_M1_TM_FRIC_STATIC_A
+#define CFG_M2_TM_FRIC_SLIDE_A    CFG_M1_TM_FRIC_SLIDE_A
+#define CFG_M2_TM_FF_LAG_DEG      CFG_M1_TM_FF_LAG_DEG
+#define CFG_M2_TM_VAPP_DEG_S      CFG_M1_TM_VAPP_DEG_S
 #endif
 
 /* ---- 霍尔扇区表来源 -------------------------------------------------------

@@ -243,6 +243,13 @@ typedef struct {
     uint16_t adc_resolution;     /* ADC 满量程码值 */
     uint8_t pole_pairs;          /* 极对数 */
     float rs_ohm;                /* ★ 相电阻 (Ω): 推电流环 kp/ki + 直流自检判据(每台可不同) */
+    /* ★ 2026-12-27u: 轨迹前馈 / 逼近段的「电机本体」参数 —— 每台一份(见 motor_config.h),
+       否则换 20 对极小电机会出现"停-走"蠕动(破黏电流/加速度尺度都不同)。 */
+    float tm_k_deg_s2_per_a;     /* 1A ≈ 多少 机械°/s² (观测器模型; 加速度前馈取 1/它) */
+    float tm_fric_static_a;      /* 破黏(静摩擦)等效电流 (A) */
+    float tm_fric_slide_a;       /* 滑动摩擦等效电流 (A) */
+    float tm_ff_lag_deg;         /* 逼近段前馈 lag 门限 (机械°) */
+    float tm_vapp_deg_s;         /* 逼近段起始速度 (机械°/s) */
     uint8_t hall_dir_rev;        /* 霍尔相序方向 */
     float hall_offset_deg;       /* 霍尔零点偏移 (deg) */
     float overcurrent_amp;       /* 过流门限 (A) */

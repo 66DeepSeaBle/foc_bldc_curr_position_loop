@@ -33,7 +33,7 @@
 
 /* 固件版本标签: 开机打一次, 并跟着 [ADCR] 每秒打一次 —— 只截日志中段也能确认
    跑的是哪一版(反复吃过"烧的不是当前源码"的亏)。 */
-#define FW_BUILD_TAG  "2026-12-27t G474 dual 10k M2pp20b"
+#define FW_BUILD_TAG  "2026-12-27u G474 dual 10k M2tune"
 
 /* 零电流标定采样点数 */
 #define APP_CAL_SAMPLES   128U
@@ -130,6 +130,12 @@ static void App_ConfigDefaults(uint8_t mot, FOC_Config_t *config)
     config->pole_pairs    = (mot == 0U) ? CFG_M1_POLE_PAIRS : CFG_M2_POLE_PAIRS;
     config->rs_ohm        = (mot == 0U) ? CFG_M1_RS_OHM     : CFG_M2_RS_OHM;
     config->hall_dir_rev  = (mot == 0U) ? CFG_M1_HALL_DIR_REV : CFG_M2_HALL_DIR_REV;
+    /* ★ 2026-12-27u: 轨迹前馈/逼近段的电机本体参数(每台一份, 不改 M1 的原值) */
+    config->tm_k_deg_s2_per_a = (mot == 0U) ? CFG_M1_TM_K_DEG_S2_PER_A : CFG_M2_TM_K_DEG_S2_PER_A;
+    config->tm_fric_static_a  = (mot == 0U) ? CFG_M1_TM_FRIC_STATIC_A  : CFG_M2_TM_FRIC_STATIC_A;
+    config->tm_fric_slide_a   = (mot == 0U) ? CFG_M1_TM_FRIC_SLIDE_A   : CFG_M2_TM_FRIC_SLIDE_A;
+    config->tm_ff_lag_deg     = (mot == 0U) ? CFG_M1_TM_FF_LAG_DEG     : CFG_M2_TM_FF_LAG_DEG;
+    config->tm_vapp_deg_s     = (mot == 0U) ? CFG_M1_TM_VAPP_DEG_S     : CFG_M2_TM_VAPP_DEG_S;
     config->hall_offset_deg = 0.0f;
     config->overcurrent_amp = CFG_OVER_CURRENT_A;
     config->align_current   = CFG_ALIGN_CURRENT_A;
@@ -155,6 +161,11 @@ static void App_PrintCalib(void)
          c->op_gain, (int)c->pole_pairs, c->rs_ohm,
          (int)c->hall_dir_rev,
          c->align_current, c->startup_current);
+    LOGD("[FW] M%u tm: K=%.0fdeg/s2/A fric=%.2f/%.2fA lag=%.2fdeg vapp=%.1fdeg/s\r\n",
+         (unsigned)(s_cur + 1U),
+         (double)c->tm_k_deg_s2_per_a, (double)c->tm_fric_static_a,
+         (double)c->tm_fric_slide_a, (double)c->tm_ff_lag_deg,
+         (double)c->tm_vapp_deg_s);
 }
 
 /* ==========================================================================

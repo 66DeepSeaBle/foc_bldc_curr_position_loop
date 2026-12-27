@@ -1356,7 +1356,13 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
    才推回来 —— 就是用户感到的“到位后振动一下”。
    28°/s 只在最后 2/9 时间里起作用(末段少走 2°), 巡航 vc 几乎不变
    (D=360/T=0.81: vc 从 776 → 783), 所以对运动负载率/耗时无影响。 */
-#define POS_TM_VAPP_DEG_S       28.0f           /* 逼近段速度(机械°/s) */
+/* ★ 2026-12-27u: 下面 5 个量(POS_TM_VAPP_DEG_S / FRIC_STATIC_A / FRIC_SLIDE_A /
+   A_PER_DEG_S2(=1/K) / FF_LAG_DEG / K_DEG_S2_PER_A)改成**每台电机一份的运行期值**:
+   由 App_ConfigDefaults() 按 mot 装进 FOC_Config_t(见 motor_config.h 第 2 节),
+   这里只是别名 —— 基准机(42BLH90)的数值与原值逐位相同。
+   原因: M2 换成 20 对极的小电机后, 破黏电流从 1.45A 变 ~0.75A、1A 的机械加速度
+   也小得多, 用旧电机的值会出现"停-走"蠕动(实测 ff 爬到 0.73A 才动、一动就撤力)。 */
+#define POS_TM_VAPP_DEG_S       (foc->config.tm_vapp_deg_s)     /* 逼近段速度(机械°/s) */
 /* ★★★ 2026-11-22 【新】加减速段时长上限(秒)
    ------------------------------------------------------------------
    问题(实测): 大角度时 T 很长 —— D=7201° ⇒ T=16.2s ⇒ ta=td=3.6s。
@@ -1429,7 +1435,7 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
    · 减速: v 降到 vapp(40°/s) ⇒ 摩擦项 ~1.0A, a_轨迹为负 ⇒ 命令自然降到
      0.6~0.7A ⇒ **真的在减速**, 不再需要"硬切"; 到目标前 v→0 时前馈
      按比例缩到 0 ⇒ 末速自然归零。 */
-#define POS_TM_FRIC_STATIC_A    1.45f    /* 等效静摩擦(破黏)电流(A) */
+#define POS_TM_FRIC_STATIC_A    (foc->config.tm_fric_static_a)   /* 等效静摩擦(破黏)电流(A) */
 /* ★★ 2026-10-25 `A2g`：滑动摩擦前馈 **0.20 → 0.35 A**（单变量实验，见下）
    ----------------------------------------------------------------------
    背景（`A2f` 实测, t3600 @speed800）：巡航 788°/s 完全平滑，但一进减速段就
@@ -1450,7 +1456,7 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
      或者 `max|tv|` 反而变大 ⇒ 直接改回 0.20f。**
 
    回退：把下面这个数改回 0.20f，别的不用动。 */
-#define POS_TM_FRIC_SLIDE_A     0.35f    /* 等效滑动摩擦电流(A)
+#define POS_TM_FRIC_SLIDE_A     (foc->config.tm_fric_slide_a)    /* 等效滑动摩擦电流(A)
                                              ★★★ 2026-10-18 (cal17) **0.70→0.20**, 由日志定标:
                                              13:43 版日志里 `Iqref` 的最小值是 **0.09~0.25A**
                                              (依次 0.09/0.11/0.16/0.17/0.19/0.20/0.24/0.25),
@@ -1474,7 +1480,8 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
 #define POS_TM_FRIC_V0_DEG_S    25.0f    /* Stribeck 过渡速度尺度(机械°/s) */
 #define POS_TM_FF_VMIN          1.0f     /* |轨迹速度| 低于它 ⇒ 前馈按比例缩到 0 */
 #define POS_TM_FF_SIGN_DEG_S    3.0f     /* 前馈符号的软过渡尺度(机械°/s) */
-#define POS_TM_A_PER_DEG_S2     0.0001f   /* 1A ≈ 10000°/s² ⇒ 0.0001 A/(°/s²) */
+/* 1A ≈ 多少 机械°/s² 的倒数(加速度前馈增益); 与 POS_TM_K_DEG_S2_PER_A 同源 */
+#define POS_TM_A_PER_DEG_S2     (1.0f / (foc->config.tm_k_deg_s2_per_a))
 /* ★★ 2026-10-11ao: 位置微调增益 0.05→0.03, **限幅 0.8→2.0A**。
    限幅原来卡在 0.8A(< 破黏 1.15A)是为了"读数毛刺推不动转子", 但它同时
    也把**刹车权限**一起卡死了(见上注 ② )。注意风险其实由**增益**决定而不是
@@ -1495,7 +1502,7 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
    带宽 ⇒ 相位滞后约 33°, 阻尼有效而不会自激。 */
 #define POS_TM_DAMP_A_PER_DEG_S 0.0020f   /* 阻尼增益(A/(°/s)) */
 /* ★ 2026-12-06 逼近段的两个收紧量(见 FOC_DoPositionLoop 里"别把转子推过齿槽") */
-#define POS_TM_FF_LAG_DEG       2.0f      /* 落后参考超过它才算"需要推"; 追平后前馈线性归零 */
+#define POS_TM_FF_LAG_DEG       (foc->config.tm_ff_lag_deg)   /* 落后参考超过它才算"需要推"; 追平后前馈线性归零 */
 /* 逼近段阻尼放大倍数(给刹车权限)。
    ★★ 2026-12-06: 2.5 → 3.0(见下面"为什么不是 4.0")。
    实测(fw 2026-12-06g): 进逼近段时转子还有 53~145eRPM(35~97°/s), 而 2.5× 只给
@@ -1514,7 +1521,7 @@ static void FOC_DoSpeedLoop(FOC_Control_t *foc, float dt_s)
      用观测器相位裕度去换, 而不是单纯乘增益。
     ★ 2026-12-06i: 改成**运行时可用按键调**(' < ' / ' > '), 见 FOC_App_SetApproachDampMult。 */
 #define POS_TM_DAMP_TAIL_DEF_MULT   3.0f
-#define POS_TM_K_DEG_S2_PER_A   10000.0f  /* 实测 1A ≈ 10000°/s² */
+#define POS_TM_K_DEG_S2_PER_A   (foc->config.tm_k_deg_s2_per_a)   /* 实测 1A ≈ 多少 机械°/s² */
 #define POS_TM_OBS_WO_RAD_S     30.0f     /* 速度观测器带宽(rad/s) ⇒ 滞后 ~33ms */
 #define POS_TM_OBS_VMAX_DEG_S   2000.0f   /* 观测速度限幅 */
 /* ★★★ cal28: 观测器模型输入的限幅(A)
